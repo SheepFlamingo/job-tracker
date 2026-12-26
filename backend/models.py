@@ -1,0 +1,231 @@
+"""Pydantic v2 request/response schemas and canonical enums matching docs/CONTRACTS.md."""
+
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, Field, field_validator
+
+WorkMode = Literal["Remote", "Hybrid", "Onsite", "Unknown"]
+
+JobStatus = Literal[
+    "Inbox",
+    "Applied",
+    "Waiting",
+    "Interview",
+    "Offer",
+    "Rejected",
+    "Ignored",
+    "Archived",
+]
+
+FilterReason = Literal[
+    "blocked_title",
+    "blocked_cohort",
+    "yoe_mismatch",
+    "location_mismatch",
+    "clearance_mismatch",
+    "below_threshold",
+    "user_ignored",
+]
+
+ClearanceStatus = Literal[
+    "None",
+    "Public Trust",
+    "Secret",
+    "Top Secret",
+    "TS/SCI",
+]
+
+
+class HealthResponse(BaseModel):
+    status: str = "ok"
+
+
+class LocationCreate(BaseModel):
+    name: str = Field(..., min_length=1)
+    search_terms: list[str]
+    enabled: bool = True
+    builtin_slug: Optional[str] = None
+    location_notes: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Location name cannot be blank")
+        return cleaned
+
+
+class LocationUpdate(BaseModel):
+    name: Optional[str] = None
+    search_terms: Optional[list[str]] = None
+    enabled: Optional[bool] = None
+    builtin_slug: Optional[str] = None
+    location_notes: Optional[str] = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Location name cannot be blank")
+        return cleaned
+
+
+class LocationOut(BaseModel):
+    id: int
+    name: str
+    search_terms: list[str]
+    enabled: bool
+    builtin_slug: Optional[str] = None
+    location_notes: str
+    created_at: str
+    inbox_count: int
+
+
+class LocationDeleteResponse(BaseModel):
+    deleted: bool = True
+    id: int
+
+
+class ConfigUpdate(BaseModel):
+    target_roles: list[str]
+    experience_range: str
+    blocked_titles: list[str]
+    blocked_cohorts: list[str]
+    confidence_threshold: int = Field(..., ge=50, le=95)
+    lookback_hours: int = Field(..., ge=1)
+    global_scoring_notes: str = ""
+    clearance_status: ClearanceStatus = "None"
+
+
+class ConfigOut(ConfigUpdate):
+    updated_at: str
+
+
+class ResumeUpdate(BaseModel):
+    content: str
+    filename: Optional[str] = None
+
+
+class ResumeOut(BaseModel):
+    content: str
+    filename: str
+    updated_at: str
+
+
+class JobOut(BaseModel):
+    id: int
+    fingerprint: str
+    url: str
+    title: str
+    company: str
+    location_id: int
+    location_name: str
+    work_mode: WorkMode
+    source_board: str
+    status: JobStatus
+    confidence_score: int
+    clearance_mentioned: bool
+    summary: str
+    strengths: list[str]
+    gaps: list[str]
+    extracted_yoe: str
+    extracted_salary: Optional[str] = None
+    description: str
+    user_notes: str
+    posted_at: Optional[str] = None
+    created_at: str
+    last_activity_at: str
+
+
+class JobUpdate(BaseModel):
+    status: Optional[JobStatus] = None
+    user_notes: Optional[str] = None
+
+
+class JobBatchItem(BaseModel):
+    fingerprint: str = Field(..., min_length=1)
+    url: str
+    title: str
+    company: str
+    location_id: int
+    work_mode: WorkMode = "Unknown"
+    source_board: str
+    confidence_score: int = Field(..., ge=0, le=100)
+    clearance_mentioned: bool = False
+    summary: str = ""
+    strengths: list[str] = Field(default_factory=list)
+    gaps: list[str] = Field(default_factory=list)
+    extracted_yoe: str = ""
+    extracted_salary: Optional[str] = None
+    description: str = ""
+    posted_at: Optional[str] = None
+
+
+class JobBatchRequest(BaseModel):
+    jobs: list[JobBatchItem]
+
+
+class JobBatchResponse(BaseModel):
+    added_count: int
+    skipped_count: int
+    added_ids: list[int]
+
+
+class FingerprintsResponse(BaseModel):
+    fingerprints: list[str]
+    urls: list[str]
+
+
+class FilteredJobItem(BaseModel):
+    fingerprint: str = Field(..., min_length=1)
+    url: str = ""
+    reason: FilterReason
+
+
+class FilteredJobsRequest(BaseModel):
+    items: list[FilteredJobItem]
+
+
+class FilteredJobsResponse(BaseModel):
+    recorded_count: int
+
+
+class ScrapeRunCreate(BaseModel):
+    locations_run: list[str] = Field(default_factory=list)
+    scraped_count: int = Field(0, ge=0)
+    added_count: int = Field(0, ge=0)
+    filtered_count: int = Field(0, ge=0)
+    errors: list[str] = Field(default_factory=list)
+    ran_at: Optional[str] = None
+
+
+class ScrapeRunOut(BaseModel):
+    id: int
+    ran_at: str
+    locations_run: list[str]
+    scraped_count: int
+    added_count: int
+    filtered_count: int
+    errors: list[str]
+
+
+class ScrapeStartRequest(BaseModel):
+    hours: Optional[int] = Field(default=None, ge=1, le=720)
+    location: Optional[str] = None
+    sites: Optional[str] = None
+    results: Optional[int] = Field(default=None, ge=1, le=100)
+    dry_run: bool = False
+
+
+class ScrapeStatusOut(BaseModel):
+    running: bool
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    exit_code: Optional[int] = None
+    last_line: str = ""
+    logs: list[str] = Field(default_factory=list)
+    params: dict[str, Any] = Field(default_factory=dict)

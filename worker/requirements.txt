@@ -1,0 +1,7 @@
+python-jobspy
+beautifulsoup4
+requests
+google-genai>=3.8.0
+pydantic
+python-dotenv
+winotify; sys_platform == "win32"

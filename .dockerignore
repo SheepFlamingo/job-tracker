@@ -1,0 +1,16 @@
+.git
+.env
+data/
+models/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+tests/
+docs/
+.agent/
+*.md
+!backend/*.md

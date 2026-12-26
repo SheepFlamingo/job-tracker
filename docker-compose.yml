@@ -1,0 +1,164 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: job-tracker-app
+    container_name: job-tracker
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: ${TZ:-America/New_York}
+      DATA_DIR: /app/data
+      STATIC_DIR: /app/static
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LOCAL_LLM_URL: ${LOCAL_LLM_URL:-}
+      LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-}
+      LOCAL_LLM_CTX: ${LOCAL_LLM_CTX:-16384}
+      LOCAL_LLM_THINK: ${LOCAL_LLM_THINK:-false}
+      LOCAL_LLM_API_KEY: ${LOCAL_LLM_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-helium}
+      GEMINI_FALLBACK_MODELS: ${GEMINI_FALLBACK_MODELS:-gemini-4-hydrogen,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-4-neon}
+      JOBSPY_SITES: ${JOBSPY_SITES:-indeed,glassdoor}
+      PROXIES: ${PROXIES:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - "${DB_HOST_PATH:-./data}:/app/data"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  # Optional one-shot CLI worker container (no host Python required):
+  #   docker compose run --rm worker --hours 48
+  worker:
+    image: job-tracker-app
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles:
+      - worker
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: ${TZ:-America/New_York}
+      API_BASE_URL: http://app:8000
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LOCAL_LLM_URL: ${LOCAL_LLM_URL:-}
+      LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-}
+      LOCAL_LLM_CTX: ${LOCAL_LLM_CTX:-16384}
+      LOCAL_LLM_THINK: ${LOCAL_LLM_THINK:-false}
+      LOCAL_LLM_API_KEY: ${LOCAL_LLM_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-helium}
+      GEMINI_FALLBACK_MODELS: ${GEMINI_FALLBACK_MODELS:-gemini-4-hydrogen,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-4-neon}
+      JOBSPY_SITES: ${JOBSPY_SITES:-indeed,glassdoor}
+      PROXIES: ${PROXIES:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      app:
+        condition: service_healthy
+    entrypoint: ["python", "worker/scrape_and_score.py", "--api-url", "http://app:8000"]
+
+  # --------------------------------------------------------------------------
+  # Optional Local Ollama — NVIDIA GPU Profile (`--profile local-gpu`)
+  # --------------------------------------------------------------------------
+  ollama-gpu:
+    image: ollama/ollama:latest
+    container_name: job-tracker-ollama-gpu
+    profiles:
+      - local-gpu
+    ports:
+      - "11434:11434"
+    environment:
+      OLLAMA_MODELS: /models
+      OLLAMA_FLASH_ATTENTION: "1"
+      OLLAMA_KV_CACHE_TYPE: q8_0
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_KEEP_ALIVE: 5m
+    volumes:
+      - "${MODEL_STORAGE_PATH:-./models}:/models"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  ollama-pull-gpu:
+    image: ollama/ollama:latest
+    profiles:
+      - local-gpu
+    depends_on:
+      ollama-gpu:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama-gpu:11434
+      HF_TOKEN: ${HF_TOKEN:-}
+    entrypoint: ["/bin/sh", "-c", "ollama pull ${LOCAL_LLM_MODEL:-qwen3:4b}"]
+    restart: "no"
+
+  # --------------------------------------------------------------------------
+  # Optional Local Ollama — CPU-Only Profile (`--profile local-cpu`)
+  # --------------------------------------------------------------------------
+  ollama-cpu:
+    image: ollama/ollama:latest
+    container_name: job-tracker-ollama-cpu
+    profiles:
+      - local-cpu
+    ports:
+      - "11434:11434"
+    environment:
+      OLLAMA_MODELS: /models
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_KEEP_ALIVE: 5m
+    volumes:
+      - "${MODEL_STORAGE_PATH:-./models}:/models"
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  ollama-pull-cpu:
+    image: ollama/ollama:latest
+    profiles:
+      - local-cpu
+    depends_on:
+      ollama-cpu:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama-cpu:11434
+      HF_TOKEN: ${HF_TOKEN:-}
+    entrypoint: ["/bin/sh", "-c", "ollama pull ${LOCAL_LLM_MODEL:-qwen3:4b}"]
+    restart: "no"
