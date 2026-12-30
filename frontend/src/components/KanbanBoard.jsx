@@ -83,10 +83,13 @@ function KanbanColumn({
       }`}
     >
       {/* Column Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 px-3.5 py-3 shrink-0">
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 px-3 py-3 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <span className={`h-2 w-2 rounded-full shrink-0 ${column.dotClass}`} />
-          <h2 className="text-xs font-semibold tracking-wide text-zinc-200 truncate">
+          <h2
+            title={column.label}
+            className="text-xs font-semibold tracking-wide text-zinc-200 truncate"
+          >
             {column.label}
           </h2>
         </div>

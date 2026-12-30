@@ -1,7 +1,7 @@
 export const KANBAN_COLUMNS = [
   {
     id: 'Inbox',
-    label: 'Inbox / To Apply',
+    label: 'Inbox',
     dotClass: 'bg-sky-400',
     ringClass: 'ring-sky-500/40 border-sky-500/50 bg-sky-500/[0.04]',
     badgeClass: 'bg-sky-500/15 text-sky-300 border-sky-500/25',

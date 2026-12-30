@@ -356,7 +356,7 @@ export default function StatusBar({
           </div>
 
           {/* Lookback Selector + Run Scrape Trigger */}
-          <div className="inline-flex items-center rounded-lg border border-sky-500/40 bg-zinc-900/90 p-0.5 shadow-sm">
+          <div className="inline-flex h-8 items-center gap-1 rounded-lg border border-sky-500/40 bg-zinc-900/90 p-0.5 shadow-sm">
             <select
               aria-label="Scrape lookback window"
               value={lookbackHours}
@@ -365,7 +365,7 @@ export default function StatusBar({
                 onLookbackHoursChange?.(Number(e.target.value))
               }
               title="Lookback window for postings"
-              className="h-7 rounded-md bg-transparent pl-2 pr-1.5 text-xs font-medium text-zinc-300 focus:outline-none disabled:opacity-50 cursor-pointer"
+              className="h-7 rounded-md bg-transparent pl-2 pr-2 text-xs font-medium leading-none text-zinc-200 focus:outline-none disabled:opacity-50 shrink-0 cursor-pointer"
             >
               {LOOKBACK_PRESETS.map((preset) => (
                 <option
@@ -378,6 +378,11 @@ export default function StatusBar({
               ))}
             </select>
 
+            <span
+              aria-hidden="true"
+              className="h-4 w-px bg-zinc-800 shrink-0"
+            />
+
             <button
               type="button"
               disabled={isBusy || activeSources.length === 0}
@@ -389,7 +394,7 @@ export default function StatusBar({
                     ? `Scrape "${activeLocation.name}" jobs posted in the last ${formatHoursLabel(lookbackHours)}`
                     : `Scrape all enabled locations posted in the last ${formatHoursLabel(lookbackHours)}`
               }
-              className="inline-flex h-7 items-center gap-1.5 rounded-md bg-sky-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:bg-sky-500/70 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              className="inline-flex h-7 items-center gap-1 rounded-md bg-sky-500 px-2.5 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:bg-sky-500/70 disabled:cursor-not-allowed transition-colors shrink-0 whitespace-nowrap cursor-pointer"
             >
               {isBusy ? (
                 <>
