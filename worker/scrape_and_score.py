@@ -12,7 +12,9 @@ import os
 from pathlib import Path
 import random
 import re
+import signal
 import sys
+import threading
 import time
 from typing import Any, Literal, Optional
 
@@ -42,16 +44,25 @@ except ImportError:  # pragma: no cover
 if __package__:
     from .ats_scraper import scrape_company_watchlists
     from .builtin_scraper import scrape_builtin
-    from .notify import send_notification
+    from .notify import send_notification, send_webhook
+    from .remotive_scraper import scrape_remotive
     from .usajobs_scraper import scrape_usajobs
 else:
     from ats_scraper import scrape_company_watchlists  # type: ignore[no-redef]
     from builtin_scraper import scrape_builtin  # type: ignore[no-redef]
-    from notify import send_notification  # type: ignore[no-redef]
+    from notify import send_notification, send_webhook  # type: ignore[no-redef]
+    from remotive_scraper import scrape_remotive  # type: ignore[no-redef]
     from usajobs_scraper import scrape_usajobs  # type: ignore[no-redef]
 
 
 DEFAULT_API_URL = "http://localhost:8000"
+VALID_SOURCES: tuple[str, ...] = (
+    "jobspy",
+    "builtin",
+    "watchlists",
+    "usajobs",
+    "remotive",
+)
 DEFAULT_LLM_PROVIDER = "ollama"
 VALID_LLM_PROVIDERS = ("ollama", "openai", "gemini")
 DEFAULT_LOCAL_LLM_URL = "http://localhost:11434"
@@ -1346,6 +1357,31 @@ def _call_jobspy(
     return jobspy_scrape_jobs(**kwargs)
 
 
+def resolve_enabled_sources(
+    config: dict[str, Any],
+    cli_sources: Optional[str] = None,
+) -> set[str]:
+    """Resolve active scraper sources from CLI ``--sources`` override or ``config.enabled_sources``."""
+    if cli_sources is not None and cli_sources.strip():
+        tokens = [item.strip().lower() for item in cli_sources.split(",") if item.strip()]
+        if not tokens:
+            raise ValueError(
+                f"No valid sources specified. Valid sources: {', '.join(VALID_SOURCES)}"
+            )
+        unknown = [tok for tok in tokens if tok not in VALID_SOURCES]
+        if unknown:
+            raise ValueError(
+                f"Unknown source(s): {', '.join(unknown)}. Valid sources: {', '.join(VALID_SOURCES)}"
+            )
+        return set(tokens)
+
+    raw_enabled = config.get("enabled_sources")
+    if not isinstance(raw_enabled, dict):
+        return set(VALID_SOURCES)
+
+    return {source for source in VALID_SOURCES if bool(raw_enabled.get(source, True))}
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Local AI Job Aggregator worker: scrape job boards, apply Stage 1/Stage 2 LLM scoring, and sync to backend."
@@ -1378,6 +1414,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Comma-separated JobSpy sites to query (default: JOBSPY_SITES env var or linkedin,indeed,glassdoor,zip_recruiter).",
+    )
+    parser.add_argument(
+        "--sources",
+        type=str,
+        default=None,
+        help=f"Comma-separated subset of scraper sources ({','.join(VALID_SOURCES)}). Overrides config.enabled_sources.",
     )
     parser.add_argument(
         "--proxies",
@@ -1437,6 +1479,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         parser.error("--results must be >= 1")
     if args.notify_threshold is not None and not (50 <= args.notify_threshold <= 100):
         parser.error("--notify-threshold must be between 50 and 100")
+    if args.sources is not None and args.sources.strip():
+        try:
+            resolve_enabled_sources({}, args.sources)
+        except ValueError as exc:
+            parser.error(str(exc))
     return args
 
 
@@ -1548,6 +1595,24 @@ def run_worker(argv: Optional[list[str]] = None) -> int:
     _load_environment()
     args = parse_args(argv)
 
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            raise KeyboardInterrupt("Received SIGTERM")
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+
+    try:
+        return _run_worker_impl(args)
+    finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+
+def _run_worker_impl(args: argparse.Namespace) -> int:
     api_url = (args.api_url or os.getenv("API_BASE_URL") or DEFAULT_API_URL).strip().rstrip("/")
     if args.test_notify:
         sent = send_notification(
@@ -1560,6 +1625,26 @@ def run_worker(argv: Optional[list[str]] = None) -> int:
             if sent
             else "Test notification attempted, but OS notification backend reported failure."
         )
+        if requests is not None:
+            try:
+                cfg_resp = requests.get(f"{api_url}/api/config", timeout=5)
+                if cfg_resp.status_code == 200:
+                    cfg_data = cfg_resp.json()
+                    webhook_url = str((cfg_data or {}).get("webhook_url") or "").strip()
+                    if webhook_url:
+                        ok, provider, detail = send_webhook(
+                            webhook_url,
+                            "Job Tracker: Test Alert",
+                            "Webhook alerts are working!",
+                            url=api_url,
+                        )
+                        print(
+                            f"Test webhook ({provider}) sent successfully."
+                            if ok
+                            else f"Test webhook ({provider}) failed: {detail}"
+                        )
+            except Exception:
+                pass
         return 0
 
     if requests is None:
@@ -1697,7 +1782,15 @@ def run_worker(argv: Optional[list[str]] = None) -> int:
     gemini_client: Any = None
     gemini_init_failed = False
     made_jobspy_query = False
-    ats_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    ats_cache: dict[tuple[str, str], Any] = {}
+    remotive_cache: dict[str, list[dict[str, Any]]] = {}
+
+    try:
+        active_sources = resolve_enabled_sources(config, args.sources)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    sources_label = ",".join(s for s in VALID_SOURCES if s in active_sources) or "none"
 
     if llm_provider == "gemini":
         scorer_label = f"provider=gemini, models={' -> '.join(model_chain)}"
@@ -1707,7 +1800,7 @@ def run_worker(argv: Optional[list[str]] = None) -> int:
     print(
         f"Starting scrape for {', '.join(locations_run)} "
         f"(lookback={effective_hours}h, roles={len(target_roles)}, "
-        f"sites={','.join(active_sites)}, proxies={len(proxies)}, "
+        f"sources={sources_label}, sites={','.join(active_sites)}, proxies={len(proxies)}, "
         f"{scorer_label}"
         f"{', DRY RUN' if args.dry_run else ''})...",
         flush=True,
@@ -1750,109 +1843,128 @@ def run_worker(argv: Optional[list[str]] = None) -> int:
         raw_jobs: list[dict[str, Any]] = []
 
         # Step 3a: python-jobspy
-        if jobspy_scrape_jobs is None:
-            warn = "python-jobspy is not installed; skipping LinkedIn/Indeed/Glassdoor/ZipRecruiter."
-            if warn not in errors:
-                errors.append(warn)
-        else:
-            for search_term in search_terms:
-                is_remote_query = search_term.strip().lower() == "remote"
-                for role in target_roles:
-                    remaining_sites = [s for s in active_sites if s not in blocked_sites]
-                    if not remaining_sites:
-                        break
-                    if made_jobspy_query:
-                        time.sleep(random.uniform(1.0, 2.0))
-                    made_jobspy_query = True
+        if "jobspy" in active_sources:
+            if jobspy_scrape_jobs is None:
+                warn = "python-jobspy is not installed; skipping LinkedIn/Indeed/Glassdoor/ZipRecruiter."
+                if warn not in errors:
+                    errors.append(warn)
+            else:
+                for search_term in search_terms:
+                    is_remote_query = search_term.strip().lower() == "remote"
+                    for role in target_roles:
+                        remaining_sites = [s for s in active_sites if s not in blocked_sites]
+                        if not remaining_sites:
+                            break
+                        if made_jobspy_query:
+                            time.sleep(random.uniform(1.0, 2.0))
+                        made_jobspy_query = True
 
-                    print(
-                        f"[{location_name}] Scraping '{role}' in '{search_term}' "
-                        f"({', '.join(remaining_sites)})...",
-                        end=" ",
-                        flush=True,
-                    )
+                        print(
+                            f"[{location_name}] Scraping '{role}' in '{search_term}' "
+                            f"({', '.join(remaining_sites)})...",
+                            end=" ",
+                            flush=True,
+                        )
 
-                    # Query full-description GraphQL boards (indeed, glassdoor) separately from
-                    # rate-limit-sensitive HTML boards (linkedin, zip_recruiter) so full job
-                    # descriptions are always retrieved without triggering extra LinkedIn requests.
-                    batch_desc_group = [s for s in remaining_sites if s in BATCH_DESCRIPTION_SITES]
-                    other_group = [s for s in remaining_sites if s not in BATCH_DESCRIPTION_SITES]
-                    query_added = 0
+                        # Query full-description GraphQL boards (indeed, glassdoor) separately from
+                        # rate-limit-sensitive HTML boards (linkedin, zip_recruiter) so full job
+                        # descriptions are always retrieved without triggering extra LinkedIn requests.
+                        batch_desc_group = [s for s in remaining_sites if s in BATCH_DESCRIPTION_SITES]
+                        other_group = [s for s in remaining_sites if s not in BATCH_DESCRIPTION_SITES]
+                        query_added = 0
 
-                    for group_sites, fetch_desc in (
-                        (batch_desc_group, True),
-                        (other_group, bool(proxies)),
-                    ):
-                        if not group_sites:
-                            continue
-                        try:
-                            df = _call_jobspy(
-                                sites=group_sites,
-                                search_term=role,
-                                location=search_term,
-                                results_wanted=results_wanted,
-                                hours_old=effective_hours,
-                                is_remote=is_remote_query,
-                                fetch_description=fetch_desc,
-                                proxies=proxies,
-                            )
-                            _record_site_attrs_errors(df, location_name, search_term, role)
-                            parsed_rows = dataframe_to_raw_jobs(df)
-                            raw_jobs.extend(parsed_rows)
-                            query_added += len(parsed_rows)
-                        except Exception as exc:
-                            err_text = str(exc)
-                            errors.append(
-                                f"JobSpy failed ({location_name} | '{search_term}' | '{role}'): {err_text}"
-                            )
-                            print(f"ERROR ({err_text})", end=" ", flush=True)
+                        for group_sites, fetch_desc in (
+                            (batch_desc_group, True),
+                            (other_group, bool(proxies)),
+                        ):
+                            if not group_sites:
+                                continue
+                            try:
+                                df = _call_jobspy(
+                                    sites=group_sites,
+                                    search_term=role,
+                                    location=search_term,
+                                    results_wanted=results_wanted,
+                                    hours_old=effective_hours,
+                                    is_remote=is_remote_query,
+                                    fetch_description=fetch_desc,
+                                    proxies=proxies,
+                                )
+                                _record_site_attrs_errors(df, location_name, search_term, role)
+                                parsed_rows = dataframe_to_raw_jobs(df)
+                                raw_jobs.extend(parsed_rows)
+                                query_added += len(parsed_rows)
+                            except Exception as exc:
+                                err_text = str(exc)
+                                errors.append(
+                                    f"JobSpy failed ({location_name} | '{search_term}' | '{role}'): {err_text}"
+                                )
+                                print(f"ERROR ({err_text})", end=" ", flush=True)
 
-                    print(f"-> {query_added} jobs", flush=True)
+                        print(f"-> {query_added} jobs", flush=True)
 
         # Step 3b: Built In regional scraper
-        builtin_slug = _clean_str(location.get("builtin_slug"))
-        if builtin_slug:
-            print(f"[{location_name}] Scraping Built In ({builtin_slug})...", end=" ", flush=True)
-            bi_jobs, bi_warnings = scrape_builtin(
-                builtin_slug,
-                target_roles=target_roles,
-                location_name=location_name,
-            )
-            raw_jobs.extend(bi_jobs)
-            errors.extend(bi_warnings)
-            print(f"-> {len(bi_jobs)} jobs", flush=True)
+        if "builtin" in active_sources:
+            builtin_slug = _clean_str(location.get("builtin_slug"))
+            if builtin_slug:
+                print(f"[{location_name}] Scraping Built In ({builtin_slug})...", end=" ", flush=True)
+                bi_jobs, bi_warnings = scrape_builtin(
+                    builtin_slug,
+                    target_roles=target_roles,
+                    location_name=location_name,
+                )
+                raw_jobs.extend(bi_jobs)
+                errors.extend(bi_warnings)
+                print(f"-> {len(bi_jobs)} jobs", flush=True)
 
-        # Step 3c: ATS company watchlists (Greenhouse / Lever / Ashby)
-        watchlists = config.get("company_watchlists") or []
-        if watchlists:
-            print(
-                f"[{location_name}] Scraping company watchlists ({len(watchlists)} entries)...",
-                end=" ",
-                flush=True,
-            )
-            ats_jobs, ats_warnings = scrape_company_watchlists(
-                watchlists,
-                location,
-                target_roles,
-                cache=ats_cache,
-            )
-            raw_jobs.extend(ats_jobs)
-            errors.extend(ats_warnings)
-            print(f"-> {len(ats_jobs)} jobs", flush=True)
+        # Step 3c: ATS company watchlists (Greenhouse / Lever / Ashby / SmartRecruiters)
+        if "watchlists" in active_sources:
+            watchlists = config.get("company_watchlists") or []
+            if watchlists:
+                print(
+                    f"[{location_name}] Scraping company watchlists ({len(watchlists)} entries)...",
+                    end=" ",
+                    flush=True,
+                )
+                ats_jobs, ats_warnings = scrape_company_watchlists(
+                    watchlists,
+                    location,
+                    target_roles,
+                    cache=ats_cache,
+                )
+                raw_jobs.extend(ats_jobs)
+                errors.extend(ats_warnings)
+                print(f"-> {len(ats_jobs)} jobs", flush=True)
 
         # Step 3d: USAJOBS Federal API (opt-in; silent no-op when unconfigured)
-        usa_jobs, usa_warnings = scrape_usajobs(
-            location,
-            target_roles,
-            hours=effective_hours,
-        )
-        if usa_jobs or usa_warnings:
-            print(
-                f"[{location_name}] Scraping USAJOBS... -> {len(usa_jobs)} jobs",
-                flush=True,
+        if "usajobs" in active_sources:
+            usa_jobs, usa_warnings = scrape_usajobs(
+                location,
+                target_roles,
+                hours=effective_hours,
             )
-        raw_jobs.extend(usa_jobs)
-        errors.extend(usa_warnings)
+            if usa_jobs or usa_warnings:
+                print(
+                    f"[{location_name}] Scraping USAJOBS... -> {len(usa_jobs)} jobs",
+                    flush=True,
+                )
+            raw_jobs.extend(usa_jobs)
+            errors.extend(usa_warnings)
+
+        # Step 3e: Remotive public remote jobs API
+        if "remotive" in active_sources:
+            rem_jobs, rem_warnings = scrape_remotive(
+                location,
+                target_roles,
+                cache=remotive_cache,
+            )
+            if rem_jobs or rem_warnings:
+                print(
+                    f"[{location_name}] Scraping Remotive... -> {len(rem_jobs)} jobs",
+                    flush=True,
+                )
+            raw_jobs.extend(rem_jobs)
+            errors.extend(rem_warnings)
 
         scraped_count += len(raw_jobs)
 
@@ -2130,6 +2242,20 @@ def run_worker(argv: Optional[list[str]] = None) -> int:
                 f"Top: {top_job['title']} @ {top_job['company']} ({top_job['confidence_score']}%)"
             )
             send_notification(title=notif_title, message=notif_msg, url=api_url)
+            webhook_url = str(config.get("webhook_url") or "").strip()
+            if webhook_url:
+                ok, provider, detail = send_webhook(
+                    webhook_url,
+                    notif_title,
+                    notif_msg,
+                    url=api_url,
+                    jobs=notifiable_jobs,
+                )
+                if not ok:
+                    print(
+                        f"WARNING: Webhook alert ({provider}) failed: {detail}",
+                        file=sys.stderr,
+                    )
 
     print(
         f"Run complete: locations={locations_run}, scraped={scraped_count}, "

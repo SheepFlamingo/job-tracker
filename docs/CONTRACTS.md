@@ -217,13 +217,25 @@ All frontend requests MUST use relative paths (`/api/...`).
     "clearance_status": "None",
     "company_watchlists": [],
     "notification_threshold": null,
+    "webhook_url": null,
+    "enabled_sources": {
+      "jobspy": true,
+      "builtin": true,
+      "watchlists": true,
+      "usajobs": true,
+      "remotive": true
+    },
+    "followup_days": 7,
     "updated_at": "2026-12-26T04:00:00Z"
   }
   ```
-- **`company_watchlists`** (`list[str]`, default `[]`): Optional ATS watchlists using `greenhouse:<slug>`, `lever:<slug>`, `ashby:<slug>`, or full board URLs (e.g., `https://boards.greenhouse.io/stripe`).
-- **`notification_threshold`** (`int | null`, default `null`): Optional separate minimum score (`50..100`) for host desktop notifications. When `null`, notifications use `confidence_threshold`.
-- **`GET /api/config`** → `200 OK`: `Config` (merges backward-compatible defaults and ignores any obsolete keys when reading older SQLite rows).
-- **`PUT /api/config`** → Request body with same fields (excluding `updated_at`, validated: `50 <= confidence_threshold <= 95`, `lookback_hours >= 1`, `clearance_status` in `ClearanceStatus`, `notification_threshold` is `null` or `50 <= notification_threshold <= 100`). Returns `200 OK`: updated `Config`.
+- **`company_watchlists`** (`list[str]`, default `[]`): Optional ATS watchlists using `greenhouse:<slug>`, `lever:<slug>`, `ashby:<slug>`, `smartrecruiters:<slug>`, or full board URLs (e.g., `https://boards.greenhouse.io/stripe`, `https://careers.smartrecruiters.com/acme`, `https://jobs.smartrecruiters.com/acme`).
+- **`notification_threshold`** (`int | null`, default `null`): Optional separate minimum score (`50..100`) for host desktop notifications and webhook alerts. When `null`, alerts use `confidence_threshold`.
+- **`webhook_url`** (`str | null`, default `null`): Optional Discord, Slack, or ntfy webhook URL for high-score match alerts (useful for Docker-only users without host OS toast support). Blank strings are trimmed to `null`; non-null values must start with `http://` or `https://`.
+- **`enabled_sources`** (`dict[SourceKey, bool]`, default all `true`): Per-source toggles for `"jobspy"`, `"builtin"`, `"watchlists"`, `"usajobs"`, and `"remotive"`. `GET /api/config` performs a backward-compatible nested merge so missing keys default to `true` on older SQLite rows.
+- **`followup_days`** (`int`, default `7`): Number of days (`1..90`) before `Applied` or `Waiting` jobs are highlighted with a subtle follow-up reminder in the Kanban UI.
+- **`GET /api/config`** → `200 OK`: `Config` (merges backward-compatible defaults including nested `enabled_sources` and ignores any obsolete keys when reading older SQLite rows).
+- **`PUT /api/config`** → Request body with same fields (excluding `updated_at`, validated: `50 <= confidence_threshold <= 95`, `lookback_hours >= 1`, `clearance_status` in `ClearanceStatus`, `notification_threshold` is `null` or `50 <= notification_threshold <= 100`, `webhook_url` is `null` or starts with `http://`/`https://`, `followup_days` in `1..90`). Returns `200 OK`: updated `Config`.
 
 ### 5.4 Resume
 - **Resume JSON shape:**
@@ -332,13 +344,46 @@ All frontend requests MUST use relative paths (`/api/...`).
     ```
   - Inserts with `INSERT OR IGNORE`.
   - `200 OK`: `{"recorded_count": 1}`
+- **`POST /api/jobs/manual`** *(registered BEFORE `/api/jobs/{job_id}`)*
+  - Request body:
+    ```json
+    {
+      "url": "https://example.com/jobs/456",
+      "description": "",
+      "title": "",
+      "company": "",
+      "location_id": 1,
+      "work_mode": null
+    }
+    ```
+    At least one of `url` or `description` must be non-empty. When `url` is provided, it must be a valid `http://` or `https://` URL. `work_mode` is optional (`"Remote"` | `"Hybrid"` | `"Onsite"` | `"Unknown"` | `null`).
+  - Loads target `location` (`404 Not Found` if missing), `config`, and `resume`.
+  - When `description` is blank and `url` is provided, calls `worker.manual_intake.fetch_job_from_url(url)` (`400 Bad Request` on invalid/SSRF URL; `422 Unprocessable Entity` if blocked or fewer than 80 non-whitespace characters extracted).
+  - Scores the job via `worker.manual_intake.score_single_job(job, location, config, resume_text)` (`502 Bad Gateway` on LLM error).
+  - **Always inserts straight into `Inbox` (`source_board="manual"`)** even if `confidence_score < config.confidence_threshold` or a Stage 2 hard gate triggered. When below threshold or gate-flagged, prefixes `summary` with `[Manual add · AI score <N>/100 (<reason>)] ` (e.g., `below 80 threshold`, `location_mismatch`, `clearance_mismatch`).
+  - Runs `create_daily_backup()` and `archive_stale_inbox_jobs(conn)` before inserting.
+  - Returns `409 Conflict` if `fingerprint` already exists in `jobs`. Removes any matching row from `filtered_fingerprints` so the manual add succeeds cleanly.
+  - Appends `(job_id, NULL, 'Inbox', now)` to `job_status_events`.
+  - `201 Created`: `JobOut`.
+- **`POST /api/jobs/bulk-status`** *(registered BEFORE `/api/jobs/{job_id}`)*
+  - Request body:
+    ```json
+    {
+      "job_ids": [1, 2, 3],
+      "status": "Ignored"
+    }
+    ```
+    `job_ids` must be a non-empty list of ints; `status` must be in `JobStatus`.
+  - Executes in a single atomic SQLite transaction (`journal_mode=DELETE`-safe): updates `status` and `last_activity_at` for existing jobs whose status changed, appends `job_status_events` rows, and syncs `filtered_fingerprints` identically to `PATCH /api/jobs/{id}` (`INSERT OR REPLACE ... 'user_ignored'` when `status == 'Ignored'`, `DELETE ... reason='user_ignored'` when `status == 'Inbox'`).
+  - `200 OK`: `{"updated_count": 3, "updated_ids": [1, 2, 3], "status": "Ignored"}`.
 - **`GET /api/jobs/export`** *(registered BEFORE `/api/jobs/{job_id}`)*
   - Query params: `format` (`"csv"` | `"json"`, default `"csv"`), `location_id` (optional `int`), `include_archived` (optional `bool`, default `false`).
   - Runs lazy 14-day auto-archive first.
   - `format=csv` → `200 OK`, `Content-Type: text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="jobs_export.csv"` with columns: `id, status, confidence_score, title, company, location_name, work_mode, source_board, extracted_salary, extracted_yoe, clearance_mentioned, posted_at, url, summary, strengths, gaps, user_notes, created_at, last_activity_at`.
   - `format=json` → `200 OK`, `Content-Type: application/json`, `Content-Disposition: attachment; filename="jobs_export.json"`.
 
-### 5.6 Scrape Runs & In-UI Single-Flight Trigger
+### 5.6 Scrape Runs, In-UI Single-Flight Trigger & Webhooks
+- **`SourceKey` enum:** `"jobspy"` | `"builtin"` | `"watchlists"` | `"usajobs"` | `"remotive"`
 - **ScrapeRun JSON shape:**
   ```json
   {
@@ -365,25 +410,44 @@ All frontend requests MUST use relative paths (`/api/...`).
       "hours": 48,
       "location": null,
       "sites": null,
+      "sources": null,
       "results": 20,
       "dry_run": false
     }
     ```
+    When `sources` is provided (`list[SourceKey]`), passes `--sources <csv>` to `worker/scrape_and_score.py` to override `config.enabled_sources` for that run.
   - `202 Accepted`: `ScrapeStatus` (starts `worker/scrape_and_score.py` targeting the running backend).
   - `409 Conflict`: if a scrape run is already active.
+- **`POST /api/scrape/stop`**
+  - Terminates the currently running scrape worker subprocess cleanly (releases the manager lock before `terminate()`/`wait()`, falling back to `kill()` after timeout).
+  - `200 OK`: `ScrapeStatus` with `"cancelled": true`.
+  - `409 Conflict`: if no scrape run is currently active.
 - **`GET /api/scrape/status`**
   - `200 OK`: `ScrapeStatus`:
     ```json
     {
       "running": true,
+      "cancelled": false,
       "started_at": "2026-12-26T04:00:00Z",
       "finished_at": null,
       "exit_code": null,
       "last_line": "[Remote (US)] Scoring 'Financial Analyst' @ Acme... ADD (88%)",
       "logs": ["..."],
-      "params": {"hours": 48, "location": null, "sites": null, "results": 20, "dry_run": false}
+      "params": {"hours": 48, "location": null, "sites": null, "sources": null, "results": 20, "dry_run": false}
     }
     ```
+- **`POST /api/webhook/test`**
+  - Request body: `{"webhook_url": null}` (when `null` or omitted, falls back to saved `config.webhook_url`).
+  - Returns `400 Bad Request` if no URL is configured or if the URL does not start with `http://` or `https://`.
+  - Calls `worker.notify.send_webhook(...)` and returns `200 OK`:
+    ```json
+    {
+      "ok": true,
+      "provider": "discord",
+      "detail": "Test webhook delivered."
+    }
+    ```
+    (`provider`: `"discord"` | `"slack"` | `"ntfy"`). Error details MUST mask secret webhook paths/tokens.
 
 ### 5.7 Analytics
 - **`GET /api/analytics`** *(registered BEFORE `/{full_path:path}`)*
@@ -469,13 +533,23 @@ All frontend requests MUST use relative paths (`/api/...`).
 
 ## 6. Worker Scoring Contract (`worker/`)
 
-### Additional Free Job Board Scrapers (v1.1)
-- **`worker/ats_scraper.py` (Greenhouse, Lever, Ashby):** Queries official free public JSON APIs (no API keys, no headless browsers, 10s HTTP timeout, per-run response cache) for entries in `config.company_watchlists` (`greenhouse:<slug>`, `lever:<slug>`, `ashby:<slug>`, or pasted board URLs). Pre-filters locally by `target_roles` and broad location compatibility before recency/dedup/Stage 1/Stage 2. Fails gracefully returning `(jobs, warnings)`.
+### Additional Free Job Board Scrapers & Notifications (v1.1–v1.2)
+- **`worker/ats_scraper.py` (Greenhouse, Lever, Ashby, SmartRecruiters):** Queries official free public JSON APIs (no API keys, no headless browsers, 10s HTTP timeout, per-run response cache) for entries in `config.company_watchlists` (`greenhouse:<slug>`, `lever:<slug>`, `ashby:<slug>`, `smartrecruiters:<slug>`, or pasted board URLs including `careers.smartrecruiters.com/<slug>` / `jobs.smartrecruiters.com/<slug>`). Pre-filters locally by `target_roles` and broad location compatibility before recency/dedup/Stage 1/Stage 2. For SmartRecruiters, fetches per-posting detail JSON (`jobAd.sections`) only for pre-filtered matches (capped at 25 per call, cached per run). Fails gracefully returning `(jobs, warnings)`.
 - **`worker/usajobs_scraper.py` (USAJOBS Federal API):** Opt-in free official API (`https://data.usajobs.gov/api/search`). Runs ONLY when both `USAJOBS_API_KEY` and `USAJOBS_EMAIL` are configured (non-empty, non-placeholder); otherwise returns `([], [])` silently with zero warnings.
-- **Desktop Notifications (`notification_threshold`, `--notify-threshold`, `--test-notify`):**
+- **`worker/remotive_scraper.py` (Remotive Public API):** Zero-key official JSON API (`https://remotive.com/api/remote-jobs`) for remote roles across industries (`source_board="remotive"`). Fetched once per run (cached), returns `[]` for non-remote locations, filters by `target_roles` and `candidate_required_location`, and fails gracefully returning `(jobs, warnings)`.
+- **Board Selection (`enabled_sources` & `--sources`):** `VALID_SOURCES = ("jobspy", "builtin", "watchlists", "usajobs", "remotive")`. CLI `--sources <csv>` overrides `config.enabled_sources` for that run.
+- **Desktop Notifications & Optional Webhooks (`notification_threshold`, `webhook_url`, `--notify-threshold`, `--test-notify`):**
   - Effective threshold resolves as: `--notify-threshold` CLI flag → `config.notification_threshold` → `config.confidence_threshold` (default `80`).
-  - Fires a native OS toast ONLY when `added_count >= 1` AND at least one added job has `confidence_score >= effective_threshold`.
-  - `--test-notify` sends a test notification immediately and exits `0` without calling the backend or scrapers.
+  - Fires a native OS toast and (when `config.webhook_url` is set) dispatches `send_webhook(...)` ONLY when `added_count >= 1` AND at least one added job has `confidence_score >= effective_threshold`.
+  - Shared `worker/notify.py` interface:
+    - `send_webhook(webhook_url: str, title: str, message: str, url: str = DEFAULT_APP_URL, jobs: Optional[list[dict[str, Any]]] = None, *, timeout: int = 10) -> tuple[bool, str, str]`
+    - Auto-detects `"discord"`, `"slack"`, or `"ntfy"` using stdlib `urllib.request` only; masks webhook secret paths/tokens in error messages.
+  - `--test-notify` sends a test desktop notification (and tests configured `webhook_url` if reachable via backend config) and exits `0`.
+- **Manual Intake Helper (`worker/manual_intake.py`):**
+  - Shared backend/worker interfaces:
+    - `fetch_job_from_url(url: str, *, timeout: int = 10, session: Any = None) -> dict[str, Any]` (SSRF-safe URL validation blocking loopback/private/link-local/reserved hosts; JSON-LD `JobPosting` → OpenGraph/HTML fallback via `requests` + `BeautifulSoup`, no headless browser).
+    - `score_single_job(job: dict[str, Any], location: dict[str, Any], config: dict[str, Any], resume_text: str) -> JobScoreResult` (reuses Stage 2 provider-agnostic LLM routing).
+- **Clean Cancellation (`SIGTERM`):** `worker/scrape_and_score.py` handles `SIGTERM` on the main thread cleanly via `KeyboardInterrupt` so `POST /api/scrape/stop` stops in-flight scrapes without partial writes.
 
 ### Stage 1 — Local Filter ($0)
 1. **Recency Lookback (`stale_posting`, non-persisted):** Every posting with a parseable `posted_at` timestamp (including relative ages parsed from Built In cards such as `"20 Days Ago"`, `"6 Hours Ago"`, `"Yesterday"`) MUST fall within the effective `--hours` window (default `config.lookback_hours`). Older listings are dropped before Stage 2 scoring and counted toward run `filtered_count`, but are **not** permanently written to `filtered_fingerprints` so wider future `--hours` runs can still consider them.

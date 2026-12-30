@@ -1,7 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, ArrowRight, CheckCircle2, Sparkles, X } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  Info,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { api } from './api';
-import { ACTIVE_STATUSES, LOOKBACK_PRESETS } from './constants';
+import {
+  ACTIVE_STATUSES,
+  DEFAULT_FOLLOWUP_DAYS,
+  LOOKBACK_PRESETS,
+  SCRAPE_SOURCES,
+} from './constants';
 import StatusBar from './components/StatusBar';
 import LocationTabs from './components/LocationTabs';
 import KanbanBoard from './components/KanbanBoard';
@@ -10,8 +22,10 @@ import ArchiveView from './components/ArchiveView';
 import AnalyticsView from './components/AnalyticsView';
 import SettingsView from './components/SettingsView';
 import AddLocationModal from './components/AddLocationModal';
+import AddJobModal from './components/AddJobModal';
 
 const PRESET_HOURS = LOOKBACK_PRESETS.map((p) => p.hours);
+const ALL_SOURCE_IDS = SCRAPE_SOURCES.map((s) => s.id);
 
 export default function App() {
   const [locations, setLocations] = useState([]);
@@ -25,7 +39,9 @@ export default function App() {
 
   const [scrapeStatus, setScrapeStatus] = useState(null);
   const [isStartingScrape, setIsStartingScrape] = useState(false);
+  const [isStoppingScrape, setIsStoppingScrape] = useState(false);
   const [lookbackHours, setLookbackHours] = useState(48);
+  const [selectedSources, setSelectedSources] = useState(null); // null = use config defaults
   const [showFailedScrapeBanner, setShowFailedScrapeBanner] = useState(false);
 
   const [jobsLoading, setJobsLoading] = useState(true);
@@ -35,12 +51,13 @@ export default function App() {
   const [selectedJob, setSelectedJob] = useState(null);
   const [locationModalOpen, setLocationModalOpen] = useState(false);
   const [editingLocation, setEditingLocation] = useState(null);
+  const [addJobModalOpen, setAddJobModalOpen] = useState(false);
 
   const [analyticsRefreshKey, setAnalyticsRefreshKey] = useState(0);
   const [archiveRefreshKey, setArchiveRefreshKey] = useState(0);
   const [archivedCount, setArchivedCount] = useState(null);
 
-  const [toast, setToast] = useState(null); // { type: 'ok'|'err', message: string }
+  const [toast, setToast] = useState(null); // { type: 'ok'|'err'|'info', message: string }
 
   const activeTabRef = useRef(activeTab);
   const wasRunningRef = useRef(false);
@@ -65,6 +82,36 @@ export default function App() {
     if (typeof activeTab !== 'number') return null;
     return locations.find((l) => l.id === activeTab) || null;
   }, [activeTab, locations]);
+
+  const defaultSources = useMemo(() => {
+    const raw = config?.enabled_sources;
+    if (!raw || typeof raw !== 'object') return ALL_SOURCE_IDS;
+    return ALL_SOURCE_IDS.filter((id) => raw[id] !== false);
+  }, [config?.enabled_sources]);
+
+  const handleToggleSource = useCallback(
+    (sourceId) => {
+      setSelectedSources((prev) => {
+        const base = Array.isArray(prev) ? prev : defaultSources;
+        const nextSet = new Set(base);
+        if (nextSet.has(sourceId)) {
+          nextSet.delete(sourceId);
+        } else {
+          nextSet.add(sourceId);
+        }
+        const nextOrdered = ALL_SOURCE_IDS.filter((id) => nextSet.has(id));
+        const matchesDefault =
+          nextOrdered.length === defaultSources.length &&
+          nextOrdered.every((id, idx) => id === defaultSources[idx]);
+        return matchesDefault ? null : nextOrdered;
+      });
+    },
+    [defaultSources]
+  );
+
+  const handleResetSources = useCallback(() => {
+    setSelectedSources(null);
+  }, []);
 
   const fetchLocationsAndRuns = useCallback(async () => {
     const [locs, latestRuns] = await Promise.all([
@@ -106,7 +153,10 @@ export default function App() {
         // Still display completion toast even if refresh hits a transient error
       }
 
-      if (status?.exit_code === 0) {
+      if (status?.cancelled) {
+        setShowFailedScrapeBanner(false);
+        showToast('info', 'Scrape cancelled');
+      } else if (status?.exit_code === 0) {
         setShowFailedScrapeBanner(false);
         const lastLine = String(status?.last_line || '');
         if (/no target roles|no enabled locations/i.test(lastLine)) {
@@ -225,6 +275,14 @@ export default function App() {
       return;
     }
 
+    const activeSources = Array.isArray(selectedSources)
+      ? selectedSources
+      : defaultSources;
+    if (activeSources.length === 0) {
+      showToast('err', 'Select at least one job board source before running a scrape.');
+      return;
+    }
+
     setIsStartingScrape(true);
     setShowFailedScrapeBanner(false);
     try {
@@ -232,14 +290,17 @@ export default function App() {
         hours: lookbackHours,
         location: activeLocation?.name ?? null,
       };
+      if (Array.isArray(selectedSources)) {
+        payload.sources = selectedSources;
+      }
       const status = await api.startScrape(payload);
       setScrapeStatus(status);
       if (status?.running) {
         wasRunningRef.current = true;
       } else if (
         status &&
-        status.exit_code !== null &&
-        status.exit_code !== undefined
+        (status.cancelled ||
+          (status.exit_code !== null && status.exit_code !== undefined))
       ) {
         await handleScrapeFinished(status);
       }
@@ -260,6 +321,35 @@ export default function App() {
       }
     } finally {
       setIsStartingScrape(false);
+    }
+  };
+
+  // In-UI Cancel Scrape trigger
+  const handleStopScrape = async () => {
+    setIsStoppingScrape(true);
+    try {
+      const status = await api.stopScrape();
+      setScrapeStatus(status);
+      wasRunningRef.current = false;
+      setShowFailedScrapeBanner(false);
+      await handleScrapeFinished({ ...status, cancelled: true });
+    } catch (err) {
+      if (err?.status === 409) {
+        try {
+          const current = await api.getScrapeStatus();
+          setScrapeStatus(current);
+          if (!current?.running) {
+            wasRunningRef.current = false;
+          }
+        } catch {
+          // Ignore status refresh failure
+        }
+        showToast('info', 'No active scrape is running.');
+      } else {
+        showToast('err', err?.message || 'Failed to cancel scrape.');
+      }
+    } finally {
+      setIsStoppingScrape(false);
     }
   };
 
@@ -478,6 +568,98 @@ export default function App() {
     }
   };
 
+  // Manual Add Job callback
+  const handleJobCreated = useCallback(
+    (createdJob) => {
+      if (!createdJob) return;
+      if (activeTab === 'all' || activeTab === createdJob.location_id) {
+        setJobs((prev) => {
+          if (prev.some((j) => j.id === createdJob.id)) return prev;
+          return [createdJob, ...prev];
+        });
+      }
+      setLocations((prev) =>
+        prev.map((loc) =>
+          loc.id === createdJob.location_id
+            ? { ...loc, inbox_count: (Number(loc.inbox_count) || 0) + 1 }
+            : loc
+        )
+      );
+      setAnalyticsRefreshKey((k) => k + 1);
+      showToast(
+        'ok',
+        `Added "${createdJob.title}" (AI score ${createdJob.confidence_score}%)`
+      );
+    },
+    [activeTab, showToast]
+  );
+
+  // Bulk Update Job Status (Inbox multi-select)
+  const handleBulkUpdateJobs = async (targetJobs, nextStatus) => {
+    if (!Array.isArray(targetJobs) || targetJobs.length === 0) return;
+
+    const ids = targetJobs.map((j) => j.id);
+    const idSet = new Set(ids);
+    const prevJobs = jobs;
+    const prevLocations = locations;
+    const prevSelected = selectedJob;
+    const nowIso = new Date().toISOString();
+    const isNowActive = ACTIVE_STATUSES.includes(nextStatus);
+
+    // Optimistic update
+    setLocations((prev) => {
+      let next = prev;
+      for (const job of targetJobs) {
+        next = adjustLocationInboxCount(next, job.location_id, job.status, nextStatus);
+      }
+      return next;
+    });
+
+    if (isNowActive) {
+      setJobs((prev) =>
+        prev.map((j) =>
+          idSet.has(j.id)
+            ? { ...j, status: nextStatus, last_activity_at: nowIso }
+            : j
+        )
+      );
+    } else {
+      setJobs((prev) => prev.filter((j) => !idSet.has(j.id)));
+    }
+
+    if (selectedJob && idSet.has(selectedJob.id)) {
+      setSelectedJob((prev) =>
+        prev ? { ...prev, status: nextStatus, last_activity_at: nowIso } : null
+      );
+    }
+
+    try {
+      const res = await api.bulkUpdateJobStatus(ids, nextStatus);
+      const count = res?.updated_count ?? ids.length;
+      setAnalyticsRefreshKey((k) => k + 1);
+      if (
+        nextStatus === 'Ignored' ||
+        nextStatus === 'Archived' ||
+        targetJobs.some((j) => j.status === 'Ignored' || j.status === 'Archived')
+      ) {
+        setArchiveRefreshKey((k) => k + 1);
+      }
+      const verb =
+        nextStatus === 'Archived'
+          ? 'Archived'
+          : nextStatus === 'Ignored'
+            ? 'Ignored'
+            : `Updated`;
+      showToast('ok', `${verb} ${count} ${count === 1 ? 'job' : 'jobs'}`);
+    } catch (err) {
+      setJobs(prevJobs);
+      setLocations(prevLocations);
+      setSelectedJob(prevSelected);
+      showToast('err', err?.message || 'Failed to update selected jobs.');
+      throw err;
+    }
+  };
+
   // Save Job Personal Notes
   const handleSaveJobNotes = async (job, userNotes) => {
     const updated = await api.updateJob(job.id, { user_notes: userNotes });
@@ -500,9 +682,16 @@ export default function App() {
         onRefresh={handleRefresh}
         scrapeStatus={scrapeStatus}
         isStartingScrape={isStartingScrape}
+        isStoppingScrape={isStoppingScrape}
         lookbackHours={lookbackHours}
         onLookbackHoursChange={handleLookbackHoursChange}
         onStartScrape={handleStartScrape}
+        onStopScrape={handleStopScrape}
+        selectedSources={selectedSources}
+        defaultSources={defaultSources}
+        onToggleSource={handleToggleSource}
+        onResetSources={handleResetSources}
+        onOpenAddJob={() => setAddJobModalOpen(true)}
         showFailedScrapeBanner={showFailedScrapeBanner}
         onDismissFailedScrapeBanner={() => setShowFailedScrapeBanner(false)}
       />
@@ -583,6 +772,7 @@ export default function App() {
           <KanbanBoard
             jobs={jobs}
             loading={jobsLoading}
+            followupDays={config?.followup_days ?? DEFAULT_FOLLOWUP_DAYS}
             onMoveJob={(job, status) => {
               handleUpdateJobStatus(job, status).catch(() => {});
             }}
@@ -590,6 +780,7 @@ export default function App() {
             onIgnoreJob={(job) => {
               handleUpdateJobStatus(job, 'Ignored').catch(() => {});
             }}
+            onBulkUpdateJobs={handleBulkUpdateJobs}
           />
         )}
       </main>
@@ -613,6 +804,15 @@ export default function App() {
         onSave={handleSaveLocation}
       />
 
+      {/* Manual Add Job Modal */}
+      <AddJobModal
+        isOpen={addJobModalOpen}
+        locations={locations}
+        defaultLocationId={typeof activeTab === 'number' ? activeTab : null}
+        onClose={() => setAddJobModalOpen(false)}
+        onCreated={handleJobCreated}
+      />
+
       {/* Toast Notification */}
       {toast && (
         <div className="fixed bottom-4 right-4 z-50 max-w-sm">
@@ -620,11 +820,15 @@ export default function App() {
             className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-xl backdrop-blur-md ${
               toast.type === 'ok'
                 ? 'border-emerald-500/40 bg-zinc-900/95 text-emerald-300'
-                : 'border-rose-500/40 bg-zinc-900/95 text-rose-300'
+                : toast.type === 'info'
+                  ? 'border-zinc-700 bg-zinc-900/95 text-zinc-200'
+                  : 'border-rose-500/40 bg-zinc-900/95 text-rose-300'
             }`}
           >
             {toast.type === 'ok' ? (
               <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            ) : toast.type === 'info' ? (
+              <Info className="h-4 w-4 shrink-0 text-zinc-400" />
             ) : (
               <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
             )}

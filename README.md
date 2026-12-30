@@ -4,10 +4,23 @@
 
 A self-hosted, single-user, privacy-first job search & Kanban tracker built for **any industry or role** (finance, healthcare, operations, marketing, engineering, design, and more).
 
-- **One-command Docker launch:** FastAPI serves both `/api/*` and the dark-mode React Kanban board + **Analytics** tab on `http://localhost:8000`, with an in-UI **Run Scrape** button and **Export CSV**—no terminal required after startup.
+- **One-command Docker launch:** FastAPI serves both `/api/*` and the dark-mode React Kanban board + **Analytics** tab on `http://localhost:8000`, with an in-UI **Run Scrape** button (plus **Cancel** and per-run **Sources** picker), **`+ Add Job`** manual intake, and **Export CSV**—no terminal required after startup.
 - **Provider-agnostic AI Judge ($0 local or cloud):** Score job descriptions against your resume using a **local Ollama model** (via Docker GPU/CPU profiles or native macOS Metal / AMD Vulkan Ollama at zero token cost), **vLLM / LM Studio**, **OpenAI**, or **Google Gemini** (with multi-model fallback).
-- **Multi-board scraping & two-stage filtering:** Combines JobSpy, regional Built In boards, zero-key **Greenhouse / Lever / Ashby** company watchlists, and opt-in **USAJOBS** federal listings. Free local Stage 1 rules (recency lookback, blocked titles & optional `"Level 3+"` shorthand, optional blocked cohorts, and automatic YoE upper-bound derived from Experience Range) drop obvious non-matches before Stage 2 LLM scoring checks **True Work Location**, **Clearance Compatibility**, and resume fit.
+- **Multi-board scraping & two-stage filtering:** Combines JobSpy, regional Built In boards, zero-key **Greenhouse / Lever / Ashby / SmartRecruiters** company watchlists, zero-key **Remotive** remote listings, and opt-in **USAJOBS** federal listings. Free local Stage 1 rules (recency lookback, blocked titles & optional `"Level 3+"` shorthand, optional blocked cohorts, and automatic YoE upper-bound derived from Experience Range) drop obvious non-matches before Stage 2 LLM scoring checks **True Work Location**, **Clearance Compatibility**, and resume fit.
 - **Own your data:** Bind-mounted SQLite (`./data/jobs.db`) with status-event history, automatic rolling 7-day backups, and 14-day lazy Inbox archiving.
+
+---
+
+## Screenshots
+
+### Kanban Board (with Follow-Up Reminders, Bulk Inbox Select & Manual Add)
+![JobTrack Kanban Board](./docs/assets/kanban-board.png)
+
+### Funnel Analytics & Response Timelines
+![JobTrack Analytics Dashboard](./docs/assets/analytics-view.png)
+
+### Settings, Company Watchlists & Active Resume
+![JobTrack Settings and Resume](./docs/assets/settings-view.png)
 
 ---
 
@@ -59,13 +72,15 @@ The launcher creates `.env`, asks one question to match your hardware (GPU / CPU
    - Add your **Target Roles** (e.g., `Financial Analyst`, `Project Manager`, `Registered Nurse`, `Software Engineer`).
    - Optionally tune **Blocked Titles** (including quick-add seniority chips or `"Level 3+"`), **Experience Range** (drives both Stage 1 YoE filtering when bounded and AI scoring), **Security Clearance**, **Confidence Threshold**, and **Global Scoring Notes**.
 3. Use **`+ Add Location`** in the top bar to add your target cities (plus optional regional Built In slugs and location scoring notes).
-4. Click **Run Scrape** in the top bar (choose `24h`, `48h`, `72h`, or `7d`) and watch live progress stream directly in the browser.
-5. Drag cards across columns (`Inbox / To Apply` → `Applied` → `Waiting` → `Interview` → `Offer` / `Rejected`), filter by **Work Mode**, **Has Salary**, **Board**, or **Sort**, take notes in the detail drawer, check the **Analytics** tab for funnel conversion & response timelines, or click **Export CSV** anytime.
+4. Click **Run Scrape** in the top bar (choose `24h`, `48h`, `72h`, or `7d`, and optionally override active **Sources** for that run), watch live progress stream directly in the browser, or click **Cancel** to terminate an in-flight worker cleanly.
+5. Drag cards across columns (`Inbox / To Apply` → `Applied` → `Waiting` → `Interview` → `Offer` / `Rejected`), filter by **Work Mode**, **Has Salary**, **Board**, or **Sort**, use **Select** in Inbox for bulk Archive/Ignore, click **`+ Add Job`** to score any pasted URL or description straight into Inbox, take notes in the detail drawer, check the **Analytics** tab for funnel conversion & response timelines, or click **Export CSV** anytime.
 
-### Optional Free ATS Watchlists & USAJOBS API
-- **Company Watchlists (Zero API Keys):** In **Settings & Resume → Company Watchlists (Optional)**, add entries like `greenhouse:stripe`, `lever:netflix`, `ashby:linear`, or paste full board URLs to pull roles directly from official public JSON APIs alongside JobSpy and Built In.
+### Optional Free ATS Watchlists, Remotive, USAJOBS & Webhook Alerts
+- **Company Watchlists (Zero API Keys):** In **Settings & Resume → Company Watchlists (Optional)**, add entries like `greenhouse:stripe`, `lever:netflix`, `ashby:linear`, `smartrecruiters:acme`, or paste full public board URLs to pull roles directly from official JSON APIs alongside JobSpy, Built In, and **Remotive** (remote-only public JSON API).
+- **Per-Source Toggles:** Toggle `JobSpy`, `Built In`, `Watchlists`, `Remotive`, and `USAJOBS` in **Settings & Resume → Board Sources**, or override them per run via the **Sources** popover next to **Run Scrape** (CLI: `--sources jobspy,remotive`).
 - **USAJOBS Federal API (Opt-In):** Register for a free key at [developer.usajobs.gov](https://developer.usajobs.gov/) and set `USAJOBS_API_KEY` and `USAJOBS_EMAIL` in `.env`. When left blank, USAJOBS is skipped silently with zero warnings.
-- **Custom Desktop Alert Threshold:** Inside **Settings & Resume → Confidence Threshold**, optionally turn on **Desktop Alert Threshold** to notify only on high-score matches (e.g., `≥ 90`) while still ingesting `80+` matches into your Inbox. Test host alerts anytime with `python worker/scrape_and_score.py --test-notify`.
+- **Custom Alert Thresholds & Webhooks (Discord / Slack / ntfy):** Inside **Settings & Resume**, optionally turn on **Desktop Alert Threshold** to notify only on high-score matches (e.g., `≥ 90`) while still ingesting `80+` matches into your Inbox, and configure an optional **Webhook URL** (with **Test Webhook**) so Docker-only setups also receive high-score alerts. Test host alerts anytime with `python worker/scrape_and_score.py --test-notify`.
+- **Follow-Up Reminders:** Configure **Follow-Up Reminder (Days)** (default `7`, range `1–90`) in Settings to subtly highlight `Applied` and `Waiting` cards needing follow-up.
 
 ---
 
@@ -127,10 +142,11 @@ job-tracker/
 ├── .env.example            # Provider-agnostic environment configuration template
 ├── docs/
 │   ├── MODELS.md           # Hardware-to-model guide (CPU, AMD RX 570, NVIDIA, Mac, Cloud)
-│   └── CONTRACTS.md        # SQLite schema, REST API contract & scoring rules
+│   ├── CONTRACTS.md        # SQLite schema, REST API contract & scoring rules
+│   └── assets/             # Clean dark-mode README screenshots (synthetic demo data)
 ├── backend/                # FastAPI REST API, raw sqlite3 + rolling backups, neutral seed
 ├── frontend/               # Dark-mode React + Vite + Tailwind + @dnd-kit Kanban SPA
-├── worker/                 # JobSpy, Built In, Greenhouse/Lever/Ashby & USAJOBS scrapers, Stage 1/2 scorer, OS notifications
+├── worker/                 # JobSpy, Built In, Greenhouse/Lever/Ashby/SmartRecruiters, Remotive & USAJOBS scrapers, manual URL intake, Stage 1/2 scorer, OS & webhook notifications
 ├── tests/                  # Automated pytest suite
 ├── .github/workflows/      # GitHub Actions CI (pytest, frontend build, Compose validation)
 └── .agent/skills/          # Reusable coding-agent workflow skills
@@ -162,5 +178,10 @@ cd frontend && npm run build
 - [x] **Funnel Analytics Dashboard** *(v1.1 — `job_status_events` history, `GET /api/analytics`, React/Tailwind/inline-SVG **Analytics** tab with conversion funnel, response timelines, weekly chart, source-board ROI & score-band calibration)*
 - [x] **Custom Notification Thresholds** *(v1.1 — `notification_threshold` setting, `--notify-threshold`, and `--test-notify` CLI self-test)*
 - [x] **Kanban Quick Controls & CI** *(v1.1 — `Has Salary`, `Board` & `Sort` controls on Kanban board + GitHub Actions CI workflow)*
+- [x] **In-UI Scrape Cancel & Board Selection** *(v1.2 — `POST /api/scrape/stop`, clean `SIGTERM` cancellation, `enabled_sources` toggles, per-run **Sources** popover & `--sources` CLI flag)*
+- [x] **Webhook Alerts (Discord / Slack / ntfy)** *(v1.2 — stdlib `urllib.request` webhook delivery, `POST /api/webhook/test`, token-masked errors & `notification_threshold` gating)*
+- [x] **Remotive & SmartRecruiters** *(v1.2 — `worker/remotive_scraper.py` public remote JSON API + `smartrecruiters:<slug>` watchlist support with pre-filtered detail fetches)*
+- [x] **Manual Add, Follow-Up Reminders & Bulk Inbox Actions** *(v1.2 — `+ Add Job` modal / `POST /api/jobs/manual`, configurable `followup_days` highlights, and atomic `POST /api/jobs/bulk-status` Inbox Archive/Ignore)*
+- [x] **README Screenshots & `v1.1.0` Release** *(v1.2 — dark-mode synthetic screenshots in `docs/assets/`, CI badge & `v1.1.0` GitHub Release)*
 
-Upcoming v1.2 enhancements are tracked in [Issue #1 (v1.2 Roadmap)](https://github.com/SheepFlamingo/job-tracker/issues/1).
+Roadmap tracking is in [Issue #1 (v1.2 Roadmap)](https://github.com/SheepFlamingo/job-tracker/issues/1).

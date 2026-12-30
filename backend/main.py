@@ -23,6 +23,7 @@ from pypdf import PdfReader
 
 from .db import (
     archive_stale_inbox_jobs,
+    compute_fingerprint,
     create_daily_backup,
     get_resumes_dir,
     init_db,
@@ -36,6 +37,7 @@ from .models import (
     AnalyticsSummary,
     ConfigOut,
     ConfigUpdate,
+    DEFAULT_ENABLED_SOURCES,
     FilterReasonMetric,
     FilteredJobsRequest,
     FilteredJobsResponse,
@@ -44,12 +46,15 @@ from .models import (
     HealthResponse,
     JobBatchRequest,
     JobBatchResponse,
+    JobBulkStatusRequest,
+    JobBulkStatusResponse,
     JobOut,
     JobUpdate,
     LocationCreate,
     LocationDeleteResponse,
     LocationOut,
     LocationUpdate,
+    ManualJobCreate,
     ResponseTimelines,
     ResumeOut,
     ResumeUpdate,
@@ -59,6 +64,8 @@ from .models import (
     ScrapeStartRequest,
     ScrapeStatusOut,
     SourceBoardMetric,
+    WebhookTestRequest,
+    WebhookTestResponse,
     WeeklyActivityPoint,
 )
 from .seed import DEFAULT_CONFIG, DEFAULT_RESUME_CONTENT, DEFAULT_RESUME_FILENAME, seed_if_empty
@@ -94,6 +101,7 @@ class _ScrapeManager:
         self._process: Optional[subprocess.Popen[str]] = None
         self._thread: Optional[threading.Thread] = None
         self._running: bool = False
+        self._cancelled: bool = False
         self._started_at: Optional[str] = None
         self._finished_at: Optional[str] = None
         self._exit_code: Optional[int] = None
@@ -104,6 +112,7 @@ class _ScrapeManager:
     def _snapshot_locked(self) -> ScrapeStatusOut:
         return ScrapeStatusOut(
             running=self._running,
+            cancelled=self._cancelled,
             started_at=self._started_at,
             finished_at=self._finished_at,
             exit_code=self._exit_code,
@@ -142,6 +151,9 @@ class _ScrapeManager:
                 cmd.extend(["--location", req.location.strip()])
             if req.sites is not None and req.sites.strip():
                 cmd.extend(["--sites", req.sites.strip()])
+            if req.sources:
+                deduped_sources = list(dict.fromkeys(req.sources))
+                cmd.extend(["--sources", ",".join(deduped_sources)])
             if req.results is not None:
                 cmd.extend(["--results", str(req.results)])
             if req.dry_run:
@@ -171,6 +183,7 @@ class _ScrapeManager:
 
             self._process = proc
             self._running = True
+            self._cancelled = False
             self._started_at = utc_now_iso()
             self._finished_at = None
             self._exit_code = None
@@ -221,6 +234,41 @@ class _ScrapeManager:
                     self._exit_code = exit_code
                     self._process = None
 
+    def stop(self, timeout: float = 5.0) -> ScrapeStatusOut:
+        with self._lock:
+            if not self._running or self._process is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="No scrape run is currently in progress",
+                )
+            self._cancelled = True
+            cancel_line = "[scrape] Cancellation requested by user."
+            self._logs.append(cancel_line)
+            self._last_line = cancel_line
+            proc = self._process
+
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        with self._lock:
+            if self._process is proc:
+                self._running = False
+                if self._finished_at is None:
+                    self._finished_at = utc_now_iso()
+                self._exit_code = proc.returncode
+                self._process = None
+            return self._snapshot_locked()
+
     def shutdown(self, timeout: float = 5.0) -> None:
         with self._lock:
             proc = self._process
@@ -266,7 +314,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Local AI Job Aggregator & Kanban Tracker",
-    version="1.0.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
@@ -562,22 +610,37 @@ def delete_location(location_id: int) -> LocationDeleteResponse:
 # ---------------------------------------------------------------------------
 
 
+def _read_config_data(conn: sqlite3.Connection) -> tuple[dict[str, Any], str]:
+    row = conn.execute("SELECT data, updated_at FROM config WHERE id = 1").fetchone()
+    if row is None:
+        now = utc_now_iso()
+        conn.execute(
+            "INSERT INTO config (id, data, updated_at) VALUES (1, ?, ?)",
+            (json.dumps(DEFAULT_CONFIG), now),
+        )
+        stored_data: dict[str, Any] = {}
+        updated_at = now
+    else:
+        parsed = json.loads(row["data"])
+        stored_data = parsed if isinstance(parsed, dict) else {}
+        updated_at = row["updated_at"]
+
+    data: dict[str, Any] = {**DEFAULT_CONFIG, **stored_data}
+    raw_sources = stored_data.get("enabled_sources")
+    merged_sources = dict(DEFAULT_ENABLED_SOURCES)
+    if isinstance(raw_sources, dict):
+        for key, val in raw_sources.items():
+            if key in DEFAULT_ENABLED_SOURCES:
+                merged_sources[key] = bool(val)
+    data["enabled_sources"] = merged_sources
+    data = {k: v for k, v in data.items() if k in ConfigUpdate.model_fields}
+    return data, updated_at
+
+
 @app.get("/api/config", response_model=ConfigOut)
 def get_config() -> ConfigOut:
     with open_connection() as conn:
-        row = conn.execute("SELECT data, updated_at FROM config WHERE id = 1").fetchone()
-        if row is None:
-            now = utc_now_iso()
-            conn.execute(
-                "INSERT INTO config (id, data, updated_at) VALUES (1, ?, ?)",
-                (json.dumps(DEFAULT_CONFIG), now),
-            )
-            data = dict(DEFAULT_CONFIG)
-            updated_at = now
-        else:
-            stored_data = json.loads(row["data"])
-            data = {**DEFAULT_CONFIG, **stored_data}
-            updated_at = row["updated_at"]
+        data, updated_at = _read_config_data(conn)
         return ConfigOut(**data, updated_at=updated_at)
 
 
@@ -912,6 +975,269 @@ def record_filtered_jobs(payload: FilteredJobsRequest) -> FilteredJobsResponse:
     return FilteredJobsResponse(recorded_count=recorded_count)
 
 
+@app.post("/api/jobs/manual", response_model=JobOut, status_code=201)
+def create_manual_job(payload: ManualJobCreate) -> JobOut:
+    with open_connection() as conn:
+        loc_row = conn.execute(
+            """
+            SELECT id, name, search_terms, enabled, builtin_slug, location_notes
+            FROM locations
+            WHERE id = ?
+            """,
+            (payload.location_id,),
+        ).fetchone()
+        if loc_row is None:
+            raise HTTPException(status_code=404, detail="Location not found")
+
+        location_dict: dict[str, Any] = {
+            "id": int(loc_row["id"]),
+            "name": loc_row["name"],
+            "search_terms": _json_loads_list(loc_row["search_terms"]),
+            "enabled": bool(loc_row["enabled"]),
+            "builtin_slug": loc_row["builtin_slug"],
+            "location_notes": loc_row["location_notes"],
+        }
+        config_dict, _ = _read_config_data(conn)
+        resume_row = conn.execute("SELECT content FROM resume WHERE id = 1").fetchone()
+        resume_text = str(resume_row["content"]) if resume_row is not None else DEFAULT_RESUME_CONTENT
+
+    url = payload.url.strip()
+    description = payload.description.strip()
+    title = payload.title.strip()
+    company = payload.company.strip()
+    work_mode = payload.work_mode
+    location_text = ""
+    posted_at: Optional[str] = None
+    extracted_salary: Optional[str] = None
+
+    if not description and url:
+        from worker.manual_intake import fetch_job_from_url
+
+        try:
+            fetched = fetch_job_from_url(url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        title = title or str(fetched.get("title") or "").strip()
+        company = company or str(fetched.get("company") or "").strip()
+        description = str(fetched.get("description") or "").strip()
+        if work_mode is None:
+            fetched_wm = str(fetched.get("work_mode") or "").strip()
+            if fetched_wm in {"Remote", "Hybrid", "Onsite", "Unknown"}:
+                work_mode = fetched_wm
+        location_text = str(fetched.get("location_text") or "").strip()
+        posted_at = fetched.get("posted_at") or None
+        extracted_salary = fetched.get("extracted_salary") or None
+
+    title = title or "Untitled Role"
+    company = company or "Unknown Company"
+    work_mode = work_mode or "Unknown"
+
+    fingerprint = compute_fingerprint(company, title, payload.location_id)
+    with open_connection() as conn:
+        dup = conn.execute(
+            "SELECT id FROM jobs WHERE fingerprint = ?",
+            (fingerprint,),
+        ).fetchone()
+    if dup is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="This job is already tracked in this location.",
+        )
+
+    from worker.manual_intake import score_single_job
+
+    job_dict: dict[str, Any] = {
+        "title": title,
+        "company": company,
+        "url": url,
+        "description": description,
+        "work_mode": work_mode,
+        "source_board": "manual",
+        "location_text": location_text,
+        "posted_at": posted_at,
+        "extracted_salary": extracted_salary,
+    }
+    try:
+        score_result = score_single_job(job_dict, location_dict, config_dict, resume_text)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"AI scoring failed: {exc}") from exc
+
+    confidence_score = int(score_result.confidence_score)
+    rejection_reason = str(score_result.rejection_reason)
+    clearance_mentioned = bool(score_result.clearance_mentioned)
+    summary = str(score_result.summary or "").strip()
+    strengths = [str(item) for item in (score_result.strengths or [])]
+    gaps = [str(item) for item in (score_result.gaps or [])]
+    extracted_yoe = str(score_result.extracted_yoe or "")
+    final_salary = score_result.extracted_salary or extracted_salary
+
+    threshold = int(config_dict.get("confidence_threshold", 80))
+    if rejection_reason not in ("none", "below_threshold"):
+        summary = f"[Manual add \u00b7 AI score {confidence_score}/100 ({rejection_reason})] {summary}".strip()
+    elif confidence_score < threshold:
+        summary = f"[Manual add \u00b7 AI score {confidence_score}/100 (below {threshold} threshold)] {summary}".strip()
+
+    create_daily_backup()
+    now = utc_now_iso()
+    with open_connection() as conn:
+        archive_stale_inbox_jobs(conn)
+        dup = conn.execute(
+            "SELECT id FROM jobs WHERE fingerprint = ?",
+            (fingerprint,),
+        ).fetchone()
+        if dup is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="This job is already tracked in this location.",
+            )
+
+        conn.execute(
+            "DELETE FROM filtered_fingerprints WHERE fingerprint = ?",
+            (fingerprint,),
+        )
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO jobs (
+                    fingerprint,
+                    url,
+                    title,
+                    company,
+                    location_id,
+                    work_mode,
+                    source_board,
+                    status,
+                    confidence_score,
+                    clearance_mentioned,
+                    summary,
+                    strengths,
+                    gaps,
+                    extracted_yoe,
+                    extracted_salary,
+                    description,
+                    user_notes,
+                    posted_at,
+                    created_at,
+                    last_activity_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'manual', 'Inbox', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+                """,
+                (
+                    fingerprint,
+                    url,
+                    title,
+                    company,
+                    payload.location_id,
+                    work_mode,
+                    confidence_score,
+                    1 if clearance_mentioned else 0,
+                    summary,
+                    json.dumps(strengths),
+                    json.dumps(gaps),
+                    extracted_yoe,
+                    final_salary,
+                    description,
+                    posted_at,
+                    now,
+                    now,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="This job is already tracked in this location.",
+            ) from exc
+
+        new_job_id = int(cursor.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO job_status_events (job_id, from_status, to_status, changed_at)
+            VALUES (?, NULL, 'Inbox', ?)
+            """,
+            (new_job_id, now),
+        )
+        created = _fetch_job_by_id(conn, new_job_id)
+        if created is None:
+            raise HTTPException(status_code=500, detail="Failed to retrieve created job")
+        return created
+
+
+@app.post("/api/jobs/bulk-status", response_model=JobBulkStatusResponse)
+def bulk_update_job_status(payload: JobBulkStatusRequest) -> JobBulkStatusResponse:
+    unique_ids = list(dict.fromkeys(payload.job_ids))
+    now = utc_now_iso()
+
+    with open_connection() as conn:
+        rows_by_id: dict[int, sqlite3.Row] = {}
+        chunk_size = 500
+        for idx in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT id, fingerprint, url, status FROM jobs WHERE id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                rows_by_id[int(row["id"])] = row
+
+        updated_ids: list[int] = []
+        event_rows: list[tuple[int, str, str, str]] = []
+        changed_rows: list[sqlite3.Row] = []
+
+        for job_id in unique_ids:
+            row = rows_by_id.get(job_id)
+            if row is None or row["status"] == payload.status:
+                continue
+            updated_ids.append(job_id)
+            event_rows.append((job_id, str(row["status"]), payload.status, now))
+            changed_rows.append(row)
+
+        if updated_ids:
+            for idx in range(0, len(updated_ids), chunk_size):
+                chunk = updated_ids[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"UPDATE jobs SET status = ?, last_activity_at = ? WHERE id IN ({placeholders})",
+                    [payload.status, now, *chunk],
+                )
+
+            conn.executemany(
+                """
+                INSERT INTO job_status_events (job_id, from_status, to_status, changed_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                event_rows,
+            )
+
+            if payload.status == "Ignored":
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO filtered_fingerprints (
+                        fingerprint, url, reason, created_at
+                    )
+                    VALUES (?, ?, 'user_ignored', ?)
+                    """,
+                    [(row["fingerprint"], row["url"], now) for row in changed_rows],
+                )
+            elif payload.status == "Inbox":
+                conn.executemany(
+                    """
+                    DELETE FROM filtered_fingerprints
+                    WHERE fingerprint = ? AND reason = 'user_ignored'
+                    """,
+                    [(row["fingerprint"],) for row in changed_rows],
+                )
+
+    return JobBulkStatusResponse(
+        updated_count=len(updated_ids),
+        updated_ids=updated_ids,
+        status=payload.status,
+    )
+
+
 @app.get("/api/jobs/export")
 def export_jobs(
     format: Literal["csv", "json"] = Query(default="csv"),
@@ -1123,9 +1449,41 @@ def start_scrape(
     return _scrape_manager.start(payload)
 
 
+@app.post("/api/scrape/stop", response_model=ScrapeStatusOut)
+def stop_scrape() -> ScrapeStatusOut:
+    return _scrape_manager.stop()
+
+
 @app.get("/api/scrape/status", response_model=ScrapeStatusOut)
 def get_scrape_status() -> ScrapeStatusOut:
     return _scrape_manager.status()
+
+
+@app.post("/api/webhook/test", response_model=WebhookTestResponse)
+def test_webhook(
+    payload: WebhookTestRequest = Body(default_factory=WebhookTestRequest),
+) -> WebhookTestResponse:
+    target_url = payload.webhook_url
+    if not target_url:
+        with open_connection() as conn:
+            config_data, _ = _read_config_data(conn)
+        raw_saved = config_data.get("webhook_url")
+        target_url = raw_saved.strip() if isinstance(raw_saved, str) and raw_saved.strip() else None
+
+    if not target_url or not target_url.lower().startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=400,
+            detail="No valid webhook URL configured. Provide an http:// or https:// webhook URL.",
+        )
+
+    from worker.notify import send_webhook
+
+    ok, provider, detail = send_webhook(
+        target_url,
+        "Job Tracker: Test Alert",
+        "Webhook alerts are configured and working!",
+    )
+    return WebhookTestResponse(ok=ok, provider=provider, detail=detail)
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""Free public JSON API scrapers for Greenhouse, Lever, and Ashby company watchlists."""
+"""Free public JSON API scrapers for Greenhouse, Lever, Ashby, and SmartRecruiters company watchlists."""
 
 from __future__ import annotations
 
@@ -38,8 +38,17 @@ _PROVIDER_HOST_MAP: dict[str, str] = {
     "job-boards.greenhouse.io": "greenhouse",
     "jobs.lever.co": "lever",
     "jobs.ashbyhq.com": "ashby",
+    "careers.smartrecruiters.com": "smartrecruiters",
+    "jobs.smartrecruiters.com": "smartrecruiters",
 }
-_PREFIX_RE = re.compile(r"^(greenhouse|lever|ashby)\s*:\s*(.+)$", re.IGNORECASE)
+_PREFIX_RE = re.compile(r"^(greenhouse|lever|ashby|smartrecruiters)\s*:\s*(.+)$", re.IGNORECASE)
+_SMARTRECRUITERS_DETAIL_CAP = 25
+_SMARTRECRUITERS_SECTION_KEYS = (
+    "companyDescription",
+    "jobDescription",
+    "qualifications",
+    "additionalInformation",
+)
 _VALID_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _ROLE_STOPWORDS = frozenset(
@@ -537,6 +546,107 @@ def parse_ashby_response(payload: Any, company_slug: str) -> list[dict[str, Any]
     return jobs
 
 
+def parse_smartrecruiters_response(payload: Any, company_slug: str) -> list[dict[str, Any]]:
+    """Parse SmartRecruiters public postings JSON into normalized raw job dicts."""
+    if not isinstance(payload, dict):
+        return []
+    raw_items = payload.get("content")
+    if not isinstance(raw_items, list):
+        return []
+
+    default_company = _slug_to_company(company_slug)
+    jobs: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        title = _collapse_ws(str(item.get("name") or ""))
+        comp_obj = item.get("company") if isinstance(item.get("company"), dict) else {}
+        company = _collapse_ws(str(comp_obj.get("name") or "")) or default_company
+        comp_ident = _collapse_ws(str(comp_obj.get("identifier") or "")) or company_slug
+        posting_id = str(item.get("id") or "").strip()
+        posting_url = str(item.get("postingUrl") or "").strip()
+        url = posting_url or (
+            f"https://jobs.smartrecruiters.com/{comp_ident}/{posting_id}" if posting_id else ""
+        )
+        if not title or not url:
+            continue
+
+        posted_at = _normalize_iso_utc(item.get("releasedDate"))
+        loc_obj = item.get("location") if isinstance(item.get("location"), dict) else {}
+        full_loc = _collapse_ws(str(loc_obj.get("fullLocation") or ""))
+        if full_loc:
+            location_text = full_loc
+        else:
+            loc_parts = [
+                _collapse_ws(str(loc_obj.get("city") or "")),
+                _collapse_ws(str(loc_obj.get("region") or "")),
+                _collapse_ws(str(loc_obj.get("country") or "")),
+            ]
+            location_text = ", ".join(p for p in loc_parts if p)
+
+        raw_hybrid = loc_obj.get("hybrid")
+        raw_remote = loc_obj.get("remote")
+        is_hybrid = raw_hybrid is True or (
+            isinstance(raw_hybrid, str) and raw_hybrid.strip().lower() in {"true", "1", "yes"}
+        )
+        is_remote = raw_remote is True or (
+            isinstance(raw_remote, str) and raw_remote.strip().lower() in {"true", "1", "yes"}
+        )
+        if is_hybrid:
+            work_mode = "Hybrid"
+        elif is_remote:
+            work_mode = "Remote"
+        else:
+            work_mode = _infer_work_mode(
+                location_text=location_text,
+                title=title,
+                description="",
+            )
+
+        detail_ref = str(item.get("ref") or "").strip() or None
+        jobs.append(
+            {
+                "title": title,
+                "company": company,
+                "url": url,
+                "location_text": location_text,
+                "work_mode": work_mode,
+                "source_board": "smartrecruiters",
+                "description": "",
+                "posted_at": posted_at,
+                "extracted_salary": None,
+                "_detail_ref": detail_ref,
+            }
+        )
+    return jobs
+
+
+def parse_smartrecruiters_detail(payload: Any) -> tuple[str, Optional[str], Optional[str]]:
+    """Parse a SmartRecruiters posting detail JSON into ``(description, posting_url, extracted_salary)``."""
+    if not isinstance(payload, dict):
+        return "", None, None
+
+    posting_url = str(payload.get("postingUrl") or "").strip() or None
+    job_ad = payload.get("jobAd") if isinstance(payload.get("jobAd"), dict) else {}
+    sections = job_ad.get("sections") if isinstance(job_ad.get("sections"), dict) else {}
+
+    parts: list[str] = []
+    for key in _SMARTRECRUITERS_SECTION_KEYS:
+        sec = sections.get(key)
+        if not isinstance(sec, dict):
+            continue
+        heading = _collapse_ws(str(sec.get("title") or ""))
+        body = _strip_html(sec.get("text"))
+        if heading and body:
+            parts.append(f"{heading}: {body}")
+        elif body:
+            parts.append(body)
+
+    description = "\n\n".join(parts)
+    extracted_salary = _extract_salary(description)
+    return description, posting_url, extracted_salary
+
+
 def fetch_company_board(
     provider: str,
     slug: str,
@@ -559,6 +669,9 @@ def fetch_company_board(
     elif prov == "ashby":
         url = f"https://api.ashbyhq.com/posting-api/job-board/{clean_slug}"
         parser = parse_ashby_response
+    elif prov == "smartrecruiters":
+        url = f"https://api.smartrecruiters.com/v1/companies/{clean_slug}/postings?limit=100"
+        parser = parse_smartrecruiters_response
     else:
         return [], [f"Unsupported ATS provider '{provider}' for slug '{clean_slug}'."]
 
@@ -708,11 +821,11 @@ def scrape_company_watchlists(
     location: dict[str, Any],
     target_roles: list[str],
     *,
-    cache: Optional[dict[tuple[str, str], list[dict[str, Any]]]] = None,
+    cache: Optional[dict[tuple[str, str], Any]] = None,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
     session: Any = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Fetch watched Greenhouse/Lever/Ashby boards (cached per run) and pre-filter for a location.
+    """Fetch watched Greenhouse/Lever/Ashby/SmartRecruiters boards (cached per run) and pre-filter for a location.
 
     Never raises unhandled exceptions; always returns ``(jobs, warnings)``.
     """
@@ -767,7 +880,65 @@ def scrape_company_watchlists(
             norm_url = str(job.get("url") or "").strip().rstrip("/")
             if norm_url and norm_url not in seen_urls:
                 seen_urls.add(norm_url)
-                deduped.append(job)
+                deduped.append(dict(job))
+
+        # Fetch SmartRecruiters posting details only for pre-filtered matches (capped per call).
+        detail_fetches_made = 0
+        http_client = session if session is not None else requests
+        for job in deduped:
+            detail_ref = str(job.pop("_detail_ref", None) or "").strip()
+            if (
+                job.get("source_board") != "smartrecruiters"
+                or not detail_ref
+                or _collapse_ws(str(job.get("description") or ""))
+            ):
+                continue
+
+            detail_cache_key = ("smartrecruiters_detail", detail_ref)
+            if detail_cache_key in active_cache:
+                detail_data = active_cache[detail_cache_key]
+            else:
+                if detail_fetches_made >= _SMARTRECRUITERS_DETAIL_CAP:
+                    continue
+                if http_client is None:
+                    warnings.append(
+                        "ATS (smartrecruiters) detail fetch skipped: 'requests' package is not installed."
+                    )
+                    break
+                if detail_fetches_made > 0 and session is None:
+                    time.sleep(random.uniform(0.3, 0.6))
+                detail_fetches_made += 1
+                try:
+                    resp = http_client.get(detail_ref, headers=DEFAULT_HEADERS, timeout=timeout)
+                    if resp.status_code != 200:
+                        warnings.append(
+                            f"ATS (smartrecruiters) detail HTTP {resp.status_code} for {detail_ref}"
+                        )
+                        active_cache[detail_cache_key] = ("", None, None)
+                        continue
+                    detail_data = parse_smartrecruiters_detail(resp.json())
+                    active_cache[detail_cache_key] = detail_data
+                except Exception as exc:
+                    warnings.append(
+                        f"ATS (smartrecruiters) detail fetch failed for {detail_ref}: {exc}"
+                    )
+                    active_cache[detail_cache_key] = ("", None, None)
+                    continue
+
+            desc, posting_url, extracted_salary = detail_data
+            if desc:
+                job["description"] = desc
+            if posting_url:
+                job["url"] = posting_url
+            if extracted_salary:
+                job["extracted_salary"] = extracted_salary
+            if job.get("work_mode") == "Unknown" and desc:
+                job["work_mode"] = _infer_work_mode(
+                    location_text=job.get("location_text"),
+                    title=job.get("title"),
+                    description=desc,
+                )
+
         return deduped, warnings
     except Exception as exc:
         warnings.append(f"ATS watchlist scrape failed: {exc}")

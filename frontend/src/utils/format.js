@@ -1,4 +1,4 @@
-import { AGING_DAYS_THRESHOLD } from '../constants';
+import { AGING_DAYS_THRESHOLD, DEFAULT_FOLLOWUP_DAYS } from '../constants';
 
 const MS_PER_DAY = 1000 * 60 * 60 * 24;
 
@@ -13,6 +13,14 @@ export function getDaysElapsed(isoString) {
 export function isJobAging(job) {
   if (!job || job.status !== 'Inbox') return false;
   return getDaysElapsed(job.last_activity_at) >= AGING_DAYS_THRESHOLD;
+}
+
+export function needsFollowUp(job, followupDays = DEFAULT_FOLLOWUP_DAYS) {
+  if (!job || (job.status !== 'Applied' && job.status !== 'Waiting')) {
+    return false;
+  }
+  const threshold = Math.max(1, Number(followupDays) || DEFAULT_FOLLOWUP_DAYS);
+  return getDaysElapsed(job.last_activity_at) >= threshold;
 }
 
 function parseTimestamp(value) {
@@ -160,7 +168,10 @@ export function formatSourceBoard(board) {
     greenhouse: 'Greenhouse',
     lever: 'Lever',
     ashby: 'Ashby',
+    smartrecruiters: 'SmartRecruiters',
+    remotive: 'Remotive',
     usajobs: 'USAJOBS',
+    manual: 'Manual',
   };
   if (map[lower]) return map[lower];
   if (lower.includes('builtin')) return 'BuiltIn';

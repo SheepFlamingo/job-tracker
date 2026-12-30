@@ -14,7 +14,7 @@ Welcome to **JobTrack** (Local AI Job Aggregator & Kanban Tracker). Read this gu
   - `--profile local-cpu`: CPU-only Ollama + auto-pull init container.
   - `--profile worker`: One-shot CLI worker (`docker compose run --rm worker --hours 48`).
 - **Persistence:** Bind-mounted SQLite database at `${DB_HOST_PATH:-./data}/jobs.db` (inside container: `/app/data/jobs.db`), rolling daily backups under `/app/data/backups/jobs_YYYY-MM-DD.db`, and uploaded resumes under `/app/data/resumes/`.
-- **Worker (`worker/scrape_and_score.py`):** Runs either via the single-flight in-UI trigger (`POST /api/scrape/start`), `docker compose run --rm worker`, or host CLI/cron.
+- **Worker (`worker/scrape_and_score.py`):** Runs either via the single-flight in-UI trigger (`POST /api/scrape/start` / `POST /api/scrape/stop` with clean `SIGTERM` handling), `docker compose run --rm worker`, or host CLI/cron.
 
 ---
 
@@ -50,10 +50,11 @@ Do **not** violate these architectural guardrails:
 |---|---|
 | `docs/CONTRACTS.md` | Single source of truth for SQLite schema, REST API, enums, fingerprint formula, and scoring rules |
 | `docs/MODELS.md` | Hardware-to-model reference guide for choosing quantized local models vs. cloud APIs |
+| `docs/assets/` | Clean dark-mode README screenshots rendered from synthetic, PII-free demo data |
 | `backend/` | FastAPI app (`main.py`), raw `sqlite3` & backups (`db.py`), Pydantic schemas (`models.py`), neutral first-boot seed (`seed.py`) |
-| `frontend/` | React + Vite + Tailwind CSS + `@dnd-kit/core` dark-mode Kanban SPA |
-| `worker/` | Scraping & two-stage scoring engine (`scrape_and_score.py`), Built In (`builtin_scraper.py`), Greenhouse/Lever/Ashby (`ats_scraper.py`), USAJOBS (`usajobs_scraper.py`), OS notifications (`notify.py`) |
-| `tests/` | Automated `pytest` suite covering dedup, Stage 1/2 filters, analytics & status events, ATS/USAJOBS scrapers, notification thresholds, export, scrape trigger, SQLite backups, 14-day archiving, and PII hygiene |
+| `frontend/` | React + Vite + Tailwind CSS + `@dnd-kit/core` dark-mode Kanban SPA (including `AddJobModal.jsx`, bulk Inbox actions, follow-up highlights, and scrape cancel/sources controls) |
+| `worker/` | Scraping & two-stage scoring engine (`scrape_and_score.py`), Built In (`builtin_scraper.py`), Greenhouse/Lever/Ashby/SmartRecruiters (`ats_scraper.py`), Remotive (`remotive_scraper.py`), USAJOBS (`usajobs_scraper.py`), SSRF-safe manual URL intake (`manual_intake.py`), OS & Discord/Slack/ntfy webhook alerts (`notify.py`) |
+| `tests/` | Automated `pytest` suite covering dedup, Stage 1/2 filters, analytics & status events, ATS/SmartRecruiters/Remotive/USAJOBS scrapers, manual URL intake & SSRF guards, bulk status, webhooks & notification thresholds, export, scrape start/stop trigger, SQLite backups, 14-day archiving, and PII hygiene |
 | `.github/workflows/ci.yml` | GitHub Actions CI (`pytest`, frontend build + relative `/api` check, Compose profile validation) |
 | `.agent/skills/` | Focused reusable `SKILL.md` workflows for common changes |
 | `Dockerfile`, `docker-compose.yml`, `start.ps1`, `start.sh` | Single-container build, hardware profiles, and one-command launchers |

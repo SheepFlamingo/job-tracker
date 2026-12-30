@@ -9,8 +9,11 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import time
+from typing import Any
+from urllib.error import HTTPError, URLError
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,10 +30,23 @@ from worker.ats_scraper import (  # noqa: E402
     parse_ashby_response,
     parse_greenhouse_response,
     parse_lever_response,
+    parse_smartrecruiters_detail,
+    parse_smartrecruiters_response,
     parse_watchlist_entry,
     scrape_company_watchlists,
 )
 from worker.builtin_scraper import parse_relative_posted_at, scrape_builtin  # noqa: E402
+from worker.manual_intake import (  # noqa: E402
+    _validate_public_http_url,
+    fetch_job_from_url,
+    parse_job_html,
+)
+from worker.notify import detect_webhook_provider, send_webhook  # noqa: E402
+from worker.remotive_scraper import (  # noqa: E402
+    filter_remotive_jobs_for_location,
+    parse_remotive_response,
+    scrape_remotive,
+)
 from worker.usajobs_scraper import parse_usajobs_response, scrape_usajobs  # noqa: E402
 from worker.scrape_and_score import (  # noqa: E402
     JobScoreResult,
@@ -45,6 +61,7 @@ from worker.scrape_and_score import (  # noqa: E402
     is_within_lookback,
     parse_args,
     parse_max_yoe_from_range,
+    resolve_enabled_sources,
     resolve_llm_settings,
     run_worker,
     score_job_with_fallback,
@@ -1476,3 +1493,840 @@ def test_v11_notification_thresholds_and_ci_workflow(monkeypatch: pytest.MonkeyP
     assert "pytest -v" in ci_text
     assert "npm run build" in ci_text
     assert "compose" in ci_text
+
+
+# ---------------------------------------------------------------------------
+# 9. v1.2: Stop Scrape, Webhooks, Sources, Remotive, SmartRecruiters, Manual Intake & Bulk Status
+# ---------------------------------------------------------------------------
+
+
+def test_v12_scrape_stop_and_sources_forwarding(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    # Idle stop returns 409 Conflict
+    idle_stop = client.post("/api/scrape/stop")
+    assert idle_stop.status_code == 409
+
+    # Real short-lived child process that catches SIGTERM cleanly and prints status
+    captured_cmds: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    child_script = (
+        "import signal, sys, time\n"
+        "def _stop(_sig, _frm):\n"
+        "    print('caught SIGTERM', flush=True)\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, _stop)\n"
+        "print('worker started', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+
+    def fake_popen(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        return real_popen([sys.executable, "-c", child_script], **kwargs)
+
+    monkeypatch.setattr("backend.main.subprocess.Popen", fake_popen)
+
+    start_resp = client.post(
+        "/api/scrape/start",
+        json={"hours": 24, "sources": ["jobspy", "remotive"]},
+    )
+    assert start_resp.status_code == 202
+    assert start_resp.json()["running"] is True
+    assert start_resp.json()["cancelled"] is False
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "--sources" in cmd
+    sources_idx = cmd.index("--sources")
+    assert cmd[sources_idx + 1] == "jobspy,remotive"
+
+    # Wait briefly for child process to install SIGTERM handler
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        st = client.get("/api/scrape/status").json()
+        if "worker started" in st["logs"]:
+            break
+        time.sleep(0.05)
+
+    stop_resp = client.post("/api/scrape/stop")
+    assert stop_resp.status_code == 200
+    stopped = stop_resp.json()
+    assert stopped["running"] is False
+    assert stopped["cancelled"] is True
+    assert stopped["finished_at"] is not None
+
+    # Stopping again after completion returns 409
+    assert client.post("/api/scrape/stop").status_code == 409
+    _scrape_manager.shutdown()
+
+
+def test_v12_webhooks_provider_detection_payloads_masking_and_endpoints(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    assert detect_webhook_provider("https://discord.com/api/webhooks/123456789/secret-tok") == "discord"
+    assert detect_webhook_provider("https://discordapp.com/api/webhooks/987654321/other-tok") == "discord"
+    assert detect_webhook_provider("https://hooks.slack.com/services/T00/B00/XXXX") == "slack"
+    assert detect_webhook_provider("https://ntfy.sh/my-jobtrack-topic") == "ntfy"
+
+    sample_jobs = [
+        {"title": f"Role {i}", "company": f"Co {i}", "confidence_score": score, "url": f"https://example.com/{i}"}
+        for i, score in enumerate([82, 95, 88, 91, 79, 98, 86])
+    ]
+
+    recorded: list[dict[str, Any]] = []
+
+    class FakeResp:
+        status = 204
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def getcode(self):
+            return self.status
+
+    def fake_urlopen(req, timeout=10):
+        recorded.append(
+            {
+                "url": req.full_url,
+                "headers": {k.lower(): v for k, v in req.header_items()},
+                "data": req.data.decode("utf-8"),
+                "timeout": timeout,
+            }
+        )
+        return FakeResp()
+
+    monkeypatch.setattr("worker.notify.urlopen", fake_urlopen)
+
+    # Discord: {"content": ...} <= 1900 chars, top 5 sorted by score desc
+    discord_url = "https://discord.com/api/webhooks/12345678901234/discordSecretToken99"
+    long_msg = "X" * 2500
+    ok_d, prov_d, _ = send_webhook(discord_url, "High Match", long_msg, jobs=sample_jobs)
+    assert ok_d is True
+    assert prov_d == "discord"
+    discord_payload = json.loads(recorded[-1]["data"])
+    assert "content" in discord_payload
+    assert len(discord_payload["content"]) <= 1900
+
+    ok_d2, _, _ = send_webhook(discord_url, "High Match", "Found matches", jobs=sample_jobs)
+    assert ok_d2 is True
+    d2_content = json.loads(recorded[-1]["data"])["content"]
+    top_scores = [int(s) for s in re.findall(r"\[(\d+)%\]", d2_content)]
+    assert top_scores == [98, 95, 91, 88, 86]
+
+    # Slack: {"text": ...}
+    slack_url = "https://hooks.slack.com/services/T12345678/B12345678/slackSecretToken"
+    ok_s, prov_s, _ = send_webhook(slack_url, "High Match", "Found matches", jobs=sample_jobs)
+    assert ok_s is True
+    assert prov_s == "slack"
+    slack_payload = json.loads(recorded[-1]["data"])
+    assert "text" in slack_payload
+    assert "[98%]" in slack_payload["text"]
+    assert "[82%]" not in slack_payload["text"]
+
+    # ntfy: UTF-8 body + Title, Tags, Click headers
+    ntfy_url = "https://ntfy.sh/jobtrack-alerts-topic"
+    ok_n, prov_n, _ = send_webhook(
+        ntfy_url,
+        "High Match",
+        "Found matches",
+        url="http://localhost:8000",
+        jobs=sample_jobs,
+    )
+    assert ok_n is True
+    assert prov_n == "ntfy"
+    ntfy_req = recorded[-1]
+    assert ntfy_req["headers"]["title"] == "High Match"
+    assert ntfy_req["headers"]["tags"] == "briefcase"
+    assert ntfy_req["headers"]["click"] == "http://localhost:8000"
+    assert "[98%]" in ntfy_req["data"]
+    assert "[79%]" not in ntfy_req["data"]
+
+    # Error handling masks raw webhook URL / token / secret path segments (URLError & HTTPError)
+    def failing_urlopen(req, timeout=10):
+        raise URLError(f"Failed connecting to {discord_url} with token discordSecretToken99")
+
+    monkeypatch.setattr("worker.notify.urlopen", failing_urlopen)
+    ok_err, prov_err, detail_err = send_webhook(discord_url, "Test", "Body")
+    assert ok_err is False
+    assert prov_err == "discord"
+    assert discord_url not in detail_err
+    assert "discordSecretToken99" not in detail_err
+    assert "12345678901234" not in detail_err
+    assert "/api/webhooks/" not in detail_err
+
+    def http_error_urlopen(req, timeout=10):
+        raise HTTPError(discord_url, 404, "Not Found", hdrs=None, fp=None)
+
+    monkeypatch.setattr("worker.notify.urlopen", http_error_urlopen)
+    ok_http, prov_http, detail_http = send_webhook(discord_url, "Test", "Body")
+    assert ok_http is False
+    assert prov_http == "discord"
+    assert "404" in detail_http
+    assert "discordSecretToken99" not in detail_http
+    assert "12345678901234" not in detail_http
+
+    # Config webhook_url validation & trimming
+    base_cfg = {
+        "target_roles": ["Data Analyst"],
+        "experience_range": "0-3 years",
+        "blocked_titles": ["Intern"],
+        "blocked_cohorts": [],
+        "confidence_threshold": 80,
+        "lookback_hours": 48,
+        "global_scoring_notes": "",
+        "clearance_status": "None",
+    }
+    assert client.put("/api/config", json={**base_cfg, "webhook_url": "   "}).json()["webhook_url"] is None
+    assert client.put("/api/config", json={**base_cfg, "webhook_url": "ftp://example.com/hook"}).status_code == 422
+    assert client.put("/api/config", json={**base_cfg, "webhook_url": "javascript:alert(1)"}).status_code == 422
+
+    # POST /api/webhook/test returns 400 when missing in payload and config
+    assert client.post("/api/webhook/test", json={}).status_code == 400
+
+    saved_resp = client.put("/api/config", json={**base_cfg, "webhook_url": slack_url})
+    assert saved_resp.status_code == 200
+    assert saved_resp.json()["webhook_url"] == slack_url
+
+    def fake_send_webhook(url, title, message, **kwargs):
+        return True, detect_webhook_provider(url), f"Mocked delivery to {detect_webhook_provider(url)}"
+
+    monkeypatch.setattr("worker.notify.send_webhook", fake_send_webhook)
+
+    # Falls back to saved config.webhook_url
+    fallback_test = client.post("/api/webhook/test", json={})
+    assert fallback_test.status_code == 200
+    assert fallback_test.json() == {
+        "ok": True,
+        "provider": "slack",
+        "detail": "Mocked delivery to slack",
+    }
+
+    # Explicit payload URL overrides saved config URL
+    override_test = client.post("/api/webhook/test", json={"webhook_url": ntfy_url})
+    assert override_test.status_code == 200
+    assert override_test.json()["provider"] == "ntfy"
+    assert override_test.json()["ok"] is True
+
+    # Invalid scheme rejected with 422
+    assert client.post("/api/webhook/test", json={"webhook_url": "ftp://bad.example/hook"}).status_code == 422
+
+    # Threshold gating with notification_threshold and CLI override
+    sel_cfg, thr_cfg = select_notifiable_jobs(
+        sample_jobs,
+        {"confidence_threshold": 80, "notification_threshold": 90},
+    )
+    assert thr_cfg == 90
+    assert sorted(j["confidence_score"] for j in sel_cfg) == [91, 95, 98]
+    sel_cli, thr_cli = select_notifiable_jobs(
+        sample_jobs,
+        {"confidence_threshold": 80, "notification_threshold": 90},
+        cli_notify_threshold=96,
+    )
+    assert thr_cli == 96
+    assert [j["confidence_score"] for j in sel_cli] == [98]
+
+
+def test_v12_enabled_sources_legacy_merge_and_cli_override(client: TestClient):
+    # Legacy SQLite config missing webhook_url, enabled_sources, and followup_days
+    legacy_missing = {
+        "target_roles": ["Business Analyst"],
+        "experience_range": "1-3 years",
+        "blocked_titles": ["Intern"],
+        "blocked_cohorts": [],
+        "confidence_threshold": 80,
+        "lookback_hours": 48,
+        "global_scoring_notes": "",
+        "clearance_status": "None",
+    }
+    with db.open_connection() as conn:
+        conn.execute("UPDATE config SET data = ? WHERE id = 1", (json.dumps(legacy_missing),))
+
+    cfg = client.get("/api/config").json()
+    assert cfg["webhook_url"] is None
+    assert cfg["followup_days"] == 7
+    assert cfg["enabled_sources"] == {
+        "jobspy": True,
+        "builtin": True,
+        "watchlists": True,
+        "usajobs": True,
+        "remotive": True,
+    }
+
+    # Partial enabled_sources merges missing keys as True
+    partial_sources = {**legacy_missing, "enabled_sources": {"jobspy": False}}
+    with db.open_connection() as conn:
+        conn.execute("UPDATE config SET data = ? WHERE id = 1", (json.dumps(partial_sources),))
+
+    merged_partial = client.get("/api/config").json()
+    assert merged_partial["enabled_sources"] == {
+        "jobspy": False,
+        "builtin": True,
+        "watchlists": True,
+        "usajobs": True,
+        "remotive": True,
+    }
+
+    # resolve_enabled_sources respects config, overrides with --sources, rejects unknown keys
+    assert resolve_enabled_sources(merged_partial) == {"builtin", "watchlists", "usajobs", "remotive"}
+    assert resolve_enabled_sources(merged_partial, cli_sources="jobspy,remotive") == {"jobspy", "remotive"}
+    with pytest.raises(ValueError, match="Unknown source"):
+        resolve_enabled_sources(merged_partial, cli_sources="jobspy,bogus_board")
+
+
+def test_v12_remotive_scraper_parsing_filtering_fingerprints_and_cache():
+    payload = {
+        "jobs": [
+            {
+                "title": "Software Engineer",
+                "company_name": "RemoteCo",
+                "url": "https://remotive.com/remote-jobs/software-dev/se-1",
+                "candidate_required_location": "USA",
+                "publication_date": "2026-12-29T10:30:00",
+                "salary": "",
+                "description": "<p>Build Python APIs. Compensation: <b>$110,000 - $135,000/yr</b>.</p>",
+            },
+            {
+                "title": "Software Engineer",
+                "company_name": "GlobalCo",
+                "url": "https://remotive.com/remote-jobs/software-dev/se-2",
+                "candidate_required_location": "Worldwide",
+                "publication_date": "2026-12-29T08:00:00+02:00",
+                "salary": "$100k - $120k",
+                "description": "<div>Work from anywhere.</div>",
+            },
+            {
+                "title": "Software Engineer",
+                "company_name": "EuroCo",
+                "url": "https://remotive.com/remote-jobs/software-dev/se-3",
+                "candidate_required_location": "EU only",
+                "publication_date": "2026-12-29",
+                "description": "Europe residents only.",
+            },
+            {
+                "title": "Software Engineer",
+                "company_name": "BritCo",
+                "url": "https://remotive.com/remote-jobs/software-dev/se-4",
+                "candidate_required_location": "UK only",
+                "publication_date": "2026-12-29",
+                "description": "UK residents only.",
+            },
+            {
+                "title": "Software Engineer",
+                "company_name": "LatamCo",
+                "url": "https://remotive.com/remote-jobs/software-dev/se-5",
+                "candidate_required_location": "LATAM",
+                "publication_date": "2026-12-29",
+                "description": "Latin America only.",
+            },
+        ]
+    }
+
+    parsed = parse_remotive_response(payload)
+    assert len(parsed) == 5
+    first = parsed[0]
+    assert first["source_board"] == "remotive"
+    assert first["work_mode"] == "Remote"
+    assert "<p>" not in first["description"] and "<b>" not in first["description"]
+    assert first["posted_at"] == "2026-12-29T10:30:00Z"
+    assert first["extracted_salary"] == "$110,000 - $135,000/yr"
+    assert parsed[1]["posted_at"] == "2026-12-29T06:00:00Z"
+
+    # Non-remote city location returns []
+    assert (
+        filter_remotive_jobs_for_location(
+            parsed,
+            ["Software Engineer"],
+            {"name": "Chicago", "search_terms": ["Chicago, IL"]},
+        )
+        == []
+    )
+
+    # Remote (US) keeps USA/Worldwide and excludes EU-only/UK-only/LATAM-only
+    kept = filter_remotive_jobs_for_location(
+        parsed,
+        ["Software Engineer"],
+        {"name": "Remote (US)", "search_terms": ["Remote"]},
+    )
+    assert [j["company"] for j in kept] == ["RemoteCo", "GlobalCo"]
+
+    # Per-location fingerprint isolation across two location_ids
+    fp_loc1 = compute_fingerprint(kept[0]["company"], kept[0]["title"], 1)
+    fp_loc2 = compute_fingerprint(kept[0]["company"], kept[0]["title"], 2)
+    assert fp_loc1 == "remoteco::software engineer::1"
+    assert fp_loc2 == "remoteco::software engineer::2"
+    assert fp_loc1 != fp_loc2
+
+    # Caching: single HTTP fetch reused across multiple calls
+    calls: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, body: dict[str, Any]):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class FakeSession:
+        def __init__(self, status_code: int, body: dict[str, Any]):
+            self._status = status_code
+            self._body = body
+
+        def get(self, url, headers=None, timeout=10):
+            calls.append(url)
+            return FakeResp(self._status, self._body)
+
+    cache: dict[str, list[dict[str, Any]]] = {}
+    ok_session = FakeSession(200, payload)
+    jobs_a, warns_a = scrape_remotive(
+        {"name": "Remote (US)", "search_terms": ["Remote"]},
+        ["Software Engineer"],
+        cache=cache,
+        session=ok_session,
+    )
+    jobs_b, warns_b = scrape_remotive(
+        {"name": "Remote (US)", "search_terms": ["Remote"]},
+        ["Software Engineer"],
+        cache=cache,
+        session=ok_session,
+    )
+    assert len(jobs_a) == 2
+    assert len(jobs_b) == 2
+    assert warns_a == [] and warns_b == []
+    assert len(calls) == 1
+
+    # HTTP 500 returns ([], [warning]) without raising
+    err_jobs, err_warns = scrape_remotive(
+        {"name": "Remote (US)", "search_terms": ["Remote"]},
+        ["Software Engineer"],
+        cache={},
+        session=FakeSession(500, {}),
+    )
+    assert err_jobs == []
+    assert len(err_warns) == 1
+    assert "500" in err_warns[0]
+
+
+def test_v12_smartrecruiters_watchlist_detail_cache_and_errors():
+    assert parse_watchlist_entry("smartrecruiters:acme-co") == ("smartrecruiters", "acme-co")
+    assert parse_watchlist_entry("https://careers.smartrecruiters.com/acme-co") == ("smartrecruiters", "acme-co")
+    assert parse_watchlist_entry("https://jobs.smartrecruiters.com/acme-co/12345") == ("smartrecruiters", "acme-co")
+
+    list_payload = {
+        "content": [
+            {
+                "id": "101",
+                "name": "Financial Analyst",
+                "company": {"name": "Acme Co", "identifier": "acme-co"},
+                "releasedDate": "2026-12-28T15:00:00.000Z",
+                "location": {"city": "Chicago", "region": "IL", "country": "us", "hybrid": True, "remote": True},
+                "ref": "https://api.smartrecruiters.com/v1/companies/acme-co/postings/101",
+            },
+            {
+                "id": "102",
+                "name": "Warehouse Manager",
+                "company": {"name": "Acme Co", "identifier": "acme-co"},
+                "releasedDate": "2026-12-28T15:00:00.000Z",
+                "location": {"city": "Chicago", "region": "IL", "country": "us", "hybrid": False, "remote": True},
+                "ref": "https://api.smartrecruiters.com/v1/companies/acme-co/postings/102",
+            },
+            {
+                "id": "103",
+                "name": "Financial Analyst II",
+                "company": {"name": "Acme Co", "identifier": "acme-co"},
+                "releasedDate": "2026-12-28T15:00:00.000Z",
+                "location": {"city": "Chicago", "region": "IL", "country": "us", "hybrid": False, "remote": False},
+                "ref": "https://api.smartrecruiters.com/v1/companies/acme-co/postings/103",
+            },
+        ]
+    }
+    parsed_list = parse_smartrecruiters_response(list_payload, "acme-co")
+    assert len(parsed_list) == 3
+    # hybrid takes precedence over remote
+    assert parsed_list[0]["work_mode"] == "Hybrid"
+    assert parsed_list[1]["work_mode"] == "Remote"
+    assert parsed_list[2]["work_mode"] == "Unknown"
+    assert parsed_list[0]["source_board"] == "smartrecruiters"
+
+    detail_payload = {
+        "postingUrl": "https://jobs.smartrecruiters.com/acme-co/101-financial-analyst",
+        "jobAd": {
+            "sections": {
+                "jobDescription": {"title": "Role", "text": "<p>Own FP&amp;A forecasting.</p>"},
+                "qualifications": {"title": "Requirements", "text": "<ul><li>2+ years Excel. $90,000 - $115,000</li></ul>"},
+            }
+        },
+    }
+    desc, posting_url, salary = parse_smartrecruiters_detail(detail_payload)
+    assert posting_url == "https://jobs.smartrecruiters.com/acme-co/101-financial-analyst"
+    assert "<p>" not in desc and "<li>" not in desc
+    assert "FP&A forecasting" in desc
+    assert salary == "$90,000 - $115,000"
+
+    # Pre-filtering before detail fetch, detail caching, _detail_ref stripped, detail HTTP error handled gracefully
+    requested_urls: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, body: dict[str, Any]):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class FakeSession:
+        def get(self, url, headers=None, timeout=10):
+            requested_urls.append(url)
+            if url.endswith("/postings?limit=100"):
+                return FakeResp(200, list_payload)
+            if url.endswith("/postings/101"):
+                return FakeResp(200, detail_payload)
+            if url.endswith("/postings/103"):
+                return FakeResp(500, {})
+            raise AssertionError(f"Unexpected URL fetched: {url}")
+
+    cache: dict[tuple[str, str], Any] = {}
+    session = FakeSession()
+    jobs1, warns1 = scrape_company_watchlists(
+        ["smartrecruiters:acme-co"],
+        {"name": "Chicago", "search_terms": ["Chicago, IL"]},
+        ["Financial Analyst"],
+        cache=cache,
+        session=session,
+    )
+    jobs2, _ = scrape_company_watchlists(
+        ["smartrecruiters:acme-co"],
+        {"name": "Chicago", "search_terms": ["Chicago, IL"]},
+        ["Financial Analyst"],
+        cache=cache,
+        session=session,
+    )
+
+    assert len(jobs1) == 2
+    assert len(jobs2) == 2
+    # Warehouse Manager (102) was pre-filtered out so its detail URL was NEVER fetched
+    assert not any(u.endswith("/postings/102") for u in requested_urls)
+    # Detail for 101 was fetched exactly once across both calls (cached)
+    assert sum(u.endswith("/postings/101") for u in requested_urls) == 1
+    # _detail_ref must be stripped from returned job dicts
+    for job in jobs1 + jobs2:
+        assert "_detail_ref" not in job
+    # Detail 101 populated description/url/salary
+    j101 = next(j for j in jobs1 if j["title"] == "Financial Analyst")
+    assert j101["url"] == "https://jobs.smartrecruiters.com/acme-co/101-financial-analyst"
+    assert j101["extracted_salary"] == "$90,000 - $115,000"
+    assert "FP&A forecasting" in j101["description"]
+    # Detail 103 HTTP 500 produced a warning without raising
+    assert any("500" in w and "103" in w for w in warns1)
+
+
+def test_v12_manual_intake_parsing_ssrf_and_endpoint(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    # JSON-LD inside @graph with TELECOMMUTE -> Remote
+    ld_html = """
+    <html><head>
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {"@type": "Organization", "name": "IgnoreMe"},
+          {
+            "@type": "JobPosting",
+            "title": "Cloud Engineer",
+            "hiringOrganization": {"@type": "Organization", "name": "Acme Cloud"},
+            "jobLocationType": "TELECOMMUTE",
+            "datePosted": "2026-12-28",
+            "baseSalary": {
+              "currency": "USD",
+              "value": {"minValue": 120000, "maxValue": 145000, "unitText": "YEAR"}
+            },
+            "description": "<p>Build resilient APIs on AWS and Python with Kubernetes.</p>"
+          }
+        ]
+      }
+      </script>
+    </head><body></body></html>
+    """
+    parsed_ld = parse_job_html(ld_html, "https://example.com/jobs/cloud")
+    assert parsed_ld["title"] == "Cloud Engineer"
+    assert parsed_ld["company"] == "Acme Cloud"
+    assert parsed_ld["work_mode"] == "Remote"
+    assert parsed_ld["extracted_salary"] == "$120,000 - $145,000/yr"
+    assert parsed_ld["posted_at"] == "2026-12-28T00:00:00Z"
+    assert "<p>" not in parsed_ld["description"]
+
+    # Fallback to OpenGraph + HTML main text
+    og_html = """
+    <html><head>
+      <meta property="og:title" content="Operations Analyst" />
+      <meta property="og:site_name" content="Northwind" />
+    </head><body>
+      <nav>Menu</nav>
+      <main>This is a fully remote operations analyst role supporting supply chain dashboards and KPI reporting.</main>
+    </body></html>
+    """
+    parsed_og = parse_job_html(og_html, "https://example.com/jobs/ops")
+    assert parsed_og["title"] == "Operations Analyst"
+    assert parsed_og["company"] == "Northwind"
+    assert parsed_og["work_mode"] == "Remote"
+    assert "supply chain dashboards" in parsed_og["description"]
+    assert "Menu" not in parsed_og["description"]
+
+    # SSRF validation blocks loopback, localhost, metadata IP, private IPs, and non-http schemes
+    for bad_url in [
+        "http://127.0.0.1:8000",
+        "http://localhost",
+        "http://169.254.169.254/latest/meta-data/",
+        "ftp://example.com",
+        "http://10.0.0.5",
+    ]:
+        with pytest.raises(ValueError):
+            _validate_public_http_url(bad_url, resolve_dns=False)
+
+    # fetch_job_from_url raises RuntimeError on HTTP 403 or description < 80 chars
+    class FakeResp:
+        def __init__(self, status_code: int, text: str, url: str = "https://example.com/job"):
+            self.status_code = status_code
+            self.text = text
+            self.url = url
+
+    class FakeSession:
+        def __init__(self, resp: FakeResp):
+            self._resp = resp
+
+        def get(self, url, headers=None, timeout=10):
+            return self._resp
+
+    with pytest.raises(RuntimeError, match="403"):
+        fetch_job_from_url("https://example.com/blocked", session=FakeSession(FakeResp(403, "Forbidden")))
+    with pytest.raises(RuntimeError, match="enough job description"):
+        fetch_job_from_url("https://example.com/thin", session=FakeSession(FakeResp(200, "<html><body>Short text</body></html>")))
+
+    # Endpoint integration tests
+    loc_id = client.get("/api/locations").json()[0]["id"]
+    long_desc = (
+        "Build and maintain Python microservices, SQL pipelines, and cloud infrastructure "
+        "for a distributed team with automated testing and CI/CD."
+    )
+
+    def _make_score(score: int, should_add: bool = True, reason: str = "none", summary: str = "Strong fit."):
+        return JobScoreResult(
+            confidence_score=score,
+            should_add=should_add,
+            rejection_reason=reason,
+            clearance_mentioned=False,
+            summary=summary,
+            strengths=["Python"],
+            gaps=[],
+            extracted_yoe="1-2 years",
+            extracted_salary=None,
+        )
+
+    fetch_calls: list[str] = []
+
+    def fake_fetch(url: str, **_kwargs):
+        fetch_calls.append(url)
+        if "blocked" in url:
+            raise RuntimeError("The job page returned HTTP 403")
+        if "ssrf" in url:
+            raise ValueError("Access to non-public IP address is not allowed.")
+        return {
+            "title": "Cloud Engineer",
+            "company": "Acme Cloud",
+            "url": url,
+            "location_text": "Remote - US",
+            "work_mode": "Remote",
+            "source_board": "manual",
+            "description": long_desc,
+            "posted_at": "2026-12-28T00:00:00Z",
+            "extracted_salary": "$125,000",
+        }
+
+    score_box: dict[str, Any] = {"fn": lambda *a, **k: _make_score(92)}
+    monkeypatch.setattr("worker.manual_intake.fetch_job_from_url", fake_fetch)
+    monkeypatch.setattr("worker.manual_intake.score_single_job", lambda *a, **k: score_box["fn"](*a, **k))
+
+    # 1. High-score job inserts straight into Inbox with event recorded
+    ok_resp = client.post(
+        "/api/jobs/manual",
+        json={"url": "https://example.com/jobs/1", "location_id": loc_id},
+    )
+    assert ok_resp.status_code == 201
+    created = ok_resp.json()
+    assert created["status"] == "Inbox"
+    assert created["source_board"] == "manual"
+    assert created["confidence_score"] == 92
+    assert created["summary"] == "Strong fit."
+    with db.open_connection() as conn:
+        events = conn.execute(
+            "SELECT from_status, to_status FROM job_status_events WHERE job_id = ?",
+            (created["id"],),
+        ).fetchall()
+        assert [(e["from_status"], e["to_status"]) for e in events] == [(None, "Inbox")]
+
+    # 2. Duplicate in same location returns 409
+    dup_resp = client.post(
+        "/api/jobs/manual",
+        json={"url": "https://example.com/jobs/1", "location_id": loc_id},
+    )
+    assert dup_resp.status_code == 409
+
+    # 3. Below-threshold job STILL returns 201 straight to Inbox with prefixed note
+    score_box["fn"] = lambda *a, **k: _make_score(68, should_add=False, reason="below_threshold", summary="Partial fit.")
+    low_resp = client.post(
+        "/api/jobs/manual",
+        json={"title": "Junior Analyst", "company": "BetaCo", "description": long_desc, "location_id": loc_id},
+    )
+    assert low_resp.status_code == 201
+    low_job = low_resp.json()
+    assert low_job["status"] == "Inbox"
+    assert low_job["summary"].startswith("[Manual add · AI score 68/100 (below 80 threshold)]")
+
+    # 4. Gate-flagged job (location_mismatch) STILL returns 201 straight to Inbox with prefixed note
+    score_box["fn"] = lambda *a, **k: _make_score(85, should_add=False, reason="location_mismatch", summary="Onsite role.")
+    gate_resp = client.post(
+        "/api/jobs/manual",
+        json={"title": "Platform Engineer", "company": "GammaCo", "description": long_desc, "location_id": loc_id},
+    )
+    assert gate_resp.status_code == 201
+    gate_job = gate_resp.json()
+    assert gate_job["status"] == "Inbox"
+    assert gate_job["summary"].startswith("[Manual add · AI score 85/100 (location_mismatch)]")
+
+    # 5. Description-only submissions did NOT call fetch_job_from_url
+    assert fetch_calls == ["https://example.com/jobs/1", "https://example.com/jobs/1"]
+
+    # 6. Blocked URL (RuntimeError) returns 422
+    blocked_resp = client.post(
+        "/api/jobs/manual",
+        json={"url": "https://example.com/blocked", "location_id": loc_id},
+    )
+    assert blocked_resp.status_code == 422
+
+    # 7. Invalid / SSRF URL returns 400 or 422
+    ssrf_resp = client.post(
+        "/api/jobs/manual",
+        json={"url": "https://example.com/ssrf", "location_id": loc_id},
+    )
+    assert ssrf_resp.status_code in (400, 422)
+    ftp_resp = client.post(
+        "/api/jobs/manual",
+        json={"url": "ftp://example.com/job", "location_id": loc_id},
+    )
+    assert ftp_resp.status_code in (400, 422)
+
+    # 8. LLM error returns 502
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("Ollama unreachable")
+
+    score_box["fn"] = boom
+    err_resp = client.post(
+        "/api/jobs/manual",
+        json={"title": "SRE", "company": "DeltaCo", "description": long_desc, "location_id": loc_id},
+    )
+    assert err_resp.status_code == 502
+
+
+def test_v12_followup_days_validation_and_bulk_status(client: TestClient):
+    cfg = client.get("/api/config").json()
+    assert cfg["followup_days"] == 7
+
+    base_cfg = {k: v for k, v in cfg.items() if k != "updated_at"}
+    assert client.put("/api/config", json={**base_cfg, "followup_days": 1}).json()["followup_days"] == 1
+    assert client.put("/api/config", json={**base_cfg, "followup_days": 90}).json()["followup_days"] == 90
+    assert client.put("/api/config", json={**base_cfg, "followup_days": 0}).status_code == 422
+    assert client.put("/api/config", json={**base_cfg, "followup_days": 91}).status_code == 422
+
+    loc_id = client.get("/api/locations").json()[0]["id"]
+    batch_resp = client.post(
+        "/api/jobs/batch",
+        json={
+            "jobs": [
+                {
+                    "fingerprint": compute_fingerprint("CoA", "Role A", loc_id),
+                    "url": "https://example.com/a",
+                    "title": "Role A",
+                    "company": "CoA",
+                    "location_id": loc_id,
+                    "work_mode": "Remote",
+                    "source_board": "indeed",
+                    "confidence_score": 85,
+                },
+                {
+                    "fingerprint": compute_fingerprint("CoB", "Role B", loc_id),
+                    "url": "https://example.com/b",
+                    "title": "Role B",
+                    "company": "CoB",
+                    "location_id": loc_id,
+                    "work_mode": "Remote",
+                    "source_board": "remotive",
+                    "confidence_score": 89,
+                },
+            ]
+        },
+    )
+    id_a, id_b = batch_resp.json()["added_ids"]
+    fp_a = compute_fingerprint("CoA", "Role A", loc_id)
+    fp_b = compute_fingerprint("CoB", "Role B", loc_id)
+
+    # Empty job_ids rejected with 422
+    assert client.post("/api/jobs/bulk-status", json={"job_ids": [], "status": "Ignored"}).status_code == 422
+
+    # Bulk Ignore with duplicated IDs deduplicates cleanly & records events + user_ignored fingerprints
+    ign_resp = client.post(
+        "/api/jobs/bulk-status",
+        json={"job_ids": [id_a, id_b, id_a], "status": "Ignored"},
+    )
+    assert ign_resp.status_code == 200
+    assert ign_resp.json() == {"updated_count": 2, "updated_ids": [id_a, id_b], "status": "Ignored"}
+
+    with db.open_connection() as conn:
+        fps = conn.execute(
+            "SELECT fingerprint, reason FROM filtered_fingerprints WHERE fingerprint IN (?, ?)",
+            (fp_a, fp_b),
+        ).fetchall()
+        assert {r["fingerprint"]: r["reason"] for r in fps} == {
+            fp_a: "user_ignored",
+            fp_b: "user_ignored",
+        }
+        ev = conn.execute(
+            "SELECT from_status, to_status FROM job_status_events WHERE job_id = ? ORDER BY id ASC",
+            (id_a,),
+        ).fetchall()
+        assert [(r["from_status"], r["to_status"]) for r in ev] == [(None, "Inbox"), ("Inbox", "Ignored")]
+
+    # Bulk Archive
+    arch_resp = client.post(
+        "/api/jobs/bulk-status",
+        json={"job_ids": [id_a, id_b], "status": "Archived"},
+    )
+    assert arch_resp.status_code == 200
+    assert arch_resp.json()["updated_count"] == 2
+    assert arch_resp.json()["status"] == "Archived"
+
+    # Bulk Restore to Inbox clears user_ignored from filtered_fingerprints
+    restore_resp = client.post(
+        "/api/jobs/bulk-status",
+        json={"job_ids": [id_a, id_b], "status": "Inbox"},
+    )
+    assert restore_resp.status_code == 200
+    assert restore_resp.json() == {"updated_count": 2, "updated_ids": [id_a, id_b], "status": "Inbox"}
+
+    with db.open_connection() as conn:
+        remaining_fp = conn.execute(
+            "SELECT fingerprint FROM filtered_fingerprints WHERE fingerprint IN (?, ?)",
+            (fp_a, fp_b),
+        ).fetchall()
+        assert remaining_fp == []
+        ev_final = conn.execute(
+            "SELECT from_status, to_status FROM job_status_events WHERE job_id = ? ORDER BY id ASC",
+            (id_a,),
+        ).fetchall()
+        assert [(r["from_status"], r["to_status"]) for r in ev_final] == [
+            (None, "Inbox"),
+            ("Inbox", "Ignored"),
+            ("Ignored", "Archived"),
+            ("Archived", "Inbox"),
+        ]

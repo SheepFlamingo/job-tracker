@@ -8,14 +8,17 @@ import {
   Clock,
   Copy,
   Download,
+  Layers,
   Loader2,
   Play,
+  Plus,
   RefreshCw,
+  Square,
   Terminal,
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import { LOOKBACK_PRESETS } from '../constants';
+import { LOOKBACK_PRESETS, SCRAPE_SOURCES } from '../constants';
 import { formatFullDateTime, formatRelativeTime } from '../utils/format';
 
 function formatHoursLabel(hours) {
@@ -32,18 +35,27 @@ export default function StatusBar({
   onRefresh,
   scrapeStatus = null,
   isStartingScrape = false,
+  isStoppingScrape = false,
   lookbackHours = 48,
   onLookbackHoursChange,
   onStartScrape,
+  onStopScrape,
+  selectedSources = null,
+  defaultSources = null,
+  onToggleSource,
+  onResetSources,
+  onOpenAddJob,
   showFailedScrapeBanner = false,
   onDismissFailedScrapeBanner,
 }) {
   const [copied, setCopied] = useState(false);
   const [cliOpen, setCliOpen] = useState(false);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
   const [errorsExpanded, setErrorsExpanded] = useState(false);
   const [logsExpanded, setLogsExpanded] = useState(false);
 
   const cliPopoverRef = useRef(null);
+  const sourcesPopoverRef = useRef(null);
   const logBoxRef = useRef(null);
 
   const latestRun = runs[0] || null;
@@ -52,6 +64,17 @@ export default function StatusBar({
 
   const isScraping = Boolean(scrapeStatus?.running);
   const isBusy = isScraping || isStartingScrape;
+
+  const allSourceIds = SCRAPE_SOURCES.map((s) => s.id);
+  const effectiveDefaultSources = Array.isArray(defaultSources)
+    ? defaultSources
+    : allSourceIds;
+  const activeSources = Array.isArray(selectedSources)
+    ? selectedSources
+    : effectiveDefaultSources;
+  const isSourcesCustomized = Array.isArray(selectedSources);
+  const showSourcesBadge =
+    isSourcesCustomized || activeSources.length < SCRAPE_SOURCES.length;
 
   const rawLogs = Array.isArray(scrapeStatus?.logs) ? scrapeStatus.logs : [];
   const recentLogs = rawLogs.slice(-20);
@@ -84,6 +107,28 @@ export default function StatusBar({
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [cliOpen]);
+
+  // Close Sources popover on outside click or Escape
+  useEffect(() => {
+    if (!sourcesOpen) return;
+    const handleMouseDown = (e) => {
+      if (
+        sourcesPopoverRef.current &&
+        !sourcesPopoverRef.current.contains(e.target)
+      ) {
+        setSourcesOpen(false);
+      }
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') setSourcesOpen(false);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [sourcesOpen]);
 
   // Auto-scroll expanded live log box to newest line
   useEffect(() => {
@@ -123,6 +168,7 @@ export default function StatusBar({
   const showLiveStrip = isScraping;
   const showFailedStrip =
     !isScraping &&
+    !scrapeStatus?.cancelled &&
     showFailedScrapeBanner &&
     scrapeStatus?.exit_code !== null &&
     scrapeStatus?.exit_code !== undefined &&
@@ -226,8 +272,89 @@ export default function StatusBar({
           )}
         </div>
 
-        {/* Right: Run Scrape (Primary), Export CSV, CLI Popover, Refresh */}
+        {/* Right: Sources, Run Scrape (Primary), Add Job, Export CSV, CLI Popover, Refresh */}
         <div className="flex flex-wrap items-center gap-2 max-w-full">
+          {/* Sources Override Popover */}
+          <div ref={sourcesPopoverRef} className="relative">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => setSourcesOpen((prev) => !prev)}
+              aria-expanded={sourcesOpen}
+              aria-label="Select scrape sources"
+              title="Choose which job board sources to include for this run"
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors shrink-0 disabled:opacity-50 cursor-pointer ${
+                sourcesOpen || isSourcesCustomized
+                  ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                  : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5 text-zinc-400" />
+              <span className="hidden sm:inline">Sources</span>
+              {showSourcesBadge && (
+                <span className="rounded bg-zinc-950/70 border border-sky-500/30 px-1 py-0.5 text-[10px] font-semibold leading-none tabular-nums text-sky-300">
+                  {activeSources.length}/{SCRAPE_SOURCES.length}
+                </span>
+              )}
+            </button>
+
+            {sourcesOpen && (
+              <div className="absolute right-0 top-full mt-2 z-40 w-[290px] sm:w-[320px] rounded-xl border border-zinc-800 bg-zinc-900 p-3 shadow-2xl">
+                <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-zinc-800">
+                  <div>
+                    <p className="text-xs font-semibold text-zinc-100">
+                      Scrape Sources
+                    </p>
+                    <p className="text-[11px] text-zinc-500">
+                      {isSourcesCustomized
+                        ? 'Override active for next run'
+                        : 'Using Settings defaults'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onResetSources?.()}
+                    disabled={!isSourcesCustomized}
+                    className="text-[11px] font-medium text-sky-400 hover:text-sky-300 disabled:text-zinc-600 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    Reset to defaults
+                  </button>
+                </div>
+
+                <div className="space-y-1">
+                  {SCRAPE_SOURCES.map((source) => {
+                    const checked = activeSources.includes(source.id);
+                    return (
+                      <label
+                        key={source.id}
+                        className={`flex items-start gap-2.5 rounded-lg border px-2.5 py-2 transition-colors cursor-pointer ${
+                          checked
+                            ? 'border-zinc-700/80 bg-zinc-950/70'
+                            : 'border-transparent hover:bg-zinc-800/50'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => onToggleSource?.(source.id)}
+                          className="mt-0.5 h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-950 accent-sky-500 cursor-pointer"
+                        />
+                        <div className="min-w-0 leading-snug">
+                          <div className="text-xs font-medium text-zinc-200">
+                            {source.label}
+                          </div>
+                          <div className="text-[11px] text-zinc-500">
+                            {source.description}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Lookback Selector + Run Scrape Trigger */}
           <div className="inline-flex items-center rounded-lg border border-sky-500/40 bg-zinc-900/90 p-0.5 shadow-sm">
             <select
@@ -253,12 +380,14 @@ export default function StatusBar({
 
             <button
               type="button"
-              disabled={isBusy}
+              disabled={isBusy || activeSources.length === 0}
               onClick={onStartScrape}
               title={
-                activeLocation?.name
-                  ? `Scrape "${activeLocation.name}" jobs posted in the last ${formatHoursLabel(lookbackHours)}`
-                  : `Scrape all enabled locations posted in the last ${formatHoursLabel(lookbackHours)}`
+                activeSources.length === 0
+                  ? 'Select at least one scrape source first'
+                  : activeLocation?.name
+                    ? `Scrape "${activeLocation.name}" jobs posted in the last ${formatHoursLabel(lookbackHours)}`
+                    : `Scrape all enabled locations posted in the last ${formatHoursLabel(lookbackHours)}`
               }
               className="inline-flex h-7 items-center gap-1.5 rounded-md bg-sky-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:bg-sky-500/70 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
@@ -275,6 +404,19 @@ export default function StatusBar({
               )}
             </button>
           </div>
+
+          {/* Add Job Manually */}
+          {onOpenAddJob && (
+            <button
+              type="button"
+              onClick={onOpenAddJob}
+              title="Add a job manually by URL or pasted description"
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-300 hover:border-emerald-400/50 hover:bg-emerald-500/20 transition-colors shrink-0 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Add Job</span>
+            </button>
+          )}
 
           {/* Export CSV Button */}
           <a
@@ -397,20 +539,43 @@ export default function StatusBar({
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setLogsExpanded((prev) => !prev)}
-              className="inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/20 transition-colors shrink-0 cursor-pointer"
-            >
-              <span>
-                {logsExpanded ? 'Hide logs' : `Logs (${recentLogs.length})`}
-              </span>
-              {logsExpanded ? (
-                <ChevronUp className="h-3 w-3" />
-              ) : (
-                <ChevronDown className="h-3 w-3" />
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onStopScrape && (
+                <button
+                  type="button"
+                  disabled={isStoppingScrape}
+                  onClick={onStopScrape}
+                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-60 disabled:cursor-not-allowed transition-colors shrink-0 cursor-pointer"
+                >
+                  {isStoppingScrape ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>Stopping…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Square className="h-2.5 w-2.5 fill-current" />
+                      <span>Cancel</span>
+                    </>
+                  )}
+                </button>
               )}
-            </button>
+
+              <button
+                type="button"
+                onClick={() => setLogsExpanded((prev) => !prev)}
+                className="inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/20 transition-colors shrink-0 cursor-pointer"
+              >
+                <span>
+                  {logsExpanded ? 'Hide logs' : `Logs (${recentLogs.length})`}
+                </span>
+                {logsExpanded ? (
+                  <ChevronUp className="h-3 w-3" />
+                ) : (
+                  <ChevronDown className="h-3 w-3" />
+                )}
+              </button>
+            </div>
           </div>
 
           {logsExpanded && (

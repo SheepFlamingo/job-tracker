@@ -1,13 +1,22 @@
-"""Cross-platform native OS notification helper (Windows, macOS, Linux)."""
+"""Cross-platform native OS notification and webhook helper (Discord, Slack, ntfy)."""
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+from typing import Any, Literal, Optional
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 DEFAULT_APP_URL = "http://localhost:8000"
+WEBHOOK_USER_AGENT = (
+    "Mozilla/5.0 (compatible; JobTracker/1.2; +http://localhost:8000)"
+)
 
 
 def _escape_applescript_string(value: str) -> str:
@@ -127,3 +136,164 @@ def send_notification(
         return _notify_linux(title, message)
     except Exception:
         return False
+
+
+def detect_webhook_provider(webhook_url: str) -> Literal["discord", "slack", "ntfy"]:
+    """Detect webhook provider from URL host/path."""
+    try:
+        parsed = urlparse((webhook_url or "").strip())
+    except ValueError:
+        return "ntfy"
+
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    if (
+        host == "discord.com"
+        or host.endswith(".discord.com")
+        or host == "discordapp.com"
+        or host.endswith(".discordapp.com")
+    ) and "/webhooks/" in path:
+        return "discord"
+    if (
+        host == "hooks.slack.com"
+        or host.endswith(".hooks.slack.com")
+        or host == "hooks.slack-gov.com"
+        or host.endswith(".hooks.slack-gov.com")
+    ):
+        return "slack"
+    return "ntfy"
+
+
+def _mask_webhook_url(webhook_url: str) -> str:
+    """Return a redacted URL preserving only scheme and host."""
+    try:
+        parsed = urlparse((webhook_url or "").strip())
+    except ValueError:
+        return "<webhook-url>"
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}/..."
+    return "<webhook-url>"
+
+
+def _scrub_webhook_secret(text: str, raw_url: str, masked: str) -> str:
+    """Remove raw webhook URL, path tokens, and query strings from error strings."""
+    cleaned = str(text or "")
+    if not raw_url:
+        return cleaned
+    cleaned = cleaned.replace(raw_url, masked)
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError:
+        return cleaned
+
+    if parsed.path and len(parsed.path.strip("/")) >= 4:
+        cleaned = cleaned.replace(parsed.path, "/...")
+    for seg in parsed.path.split("/"):
+        if len(seg) >= 8:
+            cleaned = cleaned.replace(seg, "...")
+    if parsed.query:
+        cleaned = cleaned.replace(parsed.query, "...")
+    return cleaned
+
+
+def _format_webhook_body(message: str, jobs: Optional[list[dict[str, Any]]]) -> str:
+    lines: list[str] = []
+    base_msg = (message or "").strip()
+    if base_msg:
+        lines.append(base_msg)
+
+    if jobs:
+        ranked = sorted(
+            jobs,
+            key=lambda j: int(j.get("confidence_score", 0)),
+            reverse=True,
+        )[:5]
+        job_lines: list[str] = []
+        for job in ranked:
+            score = int(job.get("confidence_score", 0))
+            title = str(job.get("title") or "Untitled Role").strip()
+            company = str(job.get("company") or "Unknown Company").strip()
+            job_url = str(job.get("url") or "").strip()
+            if job_url:
+                job_lines.append(f"- [{score}%] {title} @ {company} — {job_url}")
+            else:
+                job_lines.append(f"- [{score}%] {title} @ {company}")
+        if job_lines:
+            if lines:
+                lines.append("")
+            lines.extend(job_lines)
+
+    return "\n".join(lines).strip()
+
+
+def send_webhook(
+    webhook_url: str,
+    title: str,
+    message: str,
+    url: str = DEFAULT_APP_URL,
+    jobs: Optional[list[dict[str, Any]]] = None,
+    *,
+    timeout: int = 10,
+) -> tuple[bool, str, str]:
+    """Send a Discord, Slack, or ntfy webhook using stdlib ``urllib.request`` without raising."""
+    raw_url = (webhook_url or "").strip()
+    if not raw_url.lower().startswith(("http://", "https://")):
+        return False, "ntfy", "Webhook URL must start with http:// or https://"
+
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError:
+        return False, "ntfy", "Webhook URL must start with http:// or https://"
+    if not parsed.netloc:
+        return False, "ntfy", "Webhook URL must start with http:// or https://"
+
+    provider = detect_webhook_provider(raw_url)
+    masked = _mask_webhook_url(raw_url)
+    safe_title = re.sub(r"[\r\n]+", " ", (title or "Job Tracker")).strip() or "Job Tracker"
+    body = _format_webhook_body(message, jobs)
+
+    try:
+        if provider == "discord":
+            content = f"**{safe_title}**\n{body}" if body else f"**{safe_title}**"
+            data = json.dumps({"content": content[:1900]}).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": WEBHOOK_USER_AGENT,
+            }
+        elif provider == "slack":
+            text = f"*{safe_title}*\n{body}" if body else f"*{safe_title}*"
+            data = json.dumps({"text": text}).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": WEBHOOK_USER_AGENT,
+            }
+        else:
+            data = (body or safe_title).encode("utf-8")
+            headers = {
+                "Title": safe_title,
+                "Tags": "briefcase",
+                "Content-Type": "text/plain; charset=utf-8",
+                "User-Agent": WEBHOOK_USER_AGENT,
+            }
+            click_url = re.sub(r"[\r\n]+", "", (url or "").strip())
+            if click_url.lower().startswith(("http://", "https://")):
+                headers["Click"] = click_url
+
+        req = Request(raw_url, data=data, headers=headers, method="POST")
+        with urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None and hasattr(resp, "getcode"):
+                status = resp.getcode()
+            status_code = int(status) if status is not None else 200
+            if 200 <= status_code < 300:
+                return True, provider, "Webhook delivered."
+            return False, provider, f"Webhook delivery to {masked} failed: HTTP {status_code}"
+    except HTTPError as exc:
+        safe_err = _scrub_webhook_secret(f"HTTP {exc.code}", raw_url, masked)
+        return False, provider, f"Webhook delivery to {masked} failed: {safe_err}"
+    except URLError as exc:
+        safe_err = _scrub_webhook_secret(str(exc.reason), raw_url, masked)
+        return False, provider, f"Webhook delivery to {masked} failed: {safe_err}"
+    except Exception as exc:
+        safe_err = _scrub_webhook_secret(str(exc), raw_url, masked)
+        return False, provider, f"Webhook delivery to {masked} failed: {safe_err}"

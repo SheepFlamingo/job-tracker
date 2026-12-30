@@ -1,18 +1,47 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   Check,
+  Clock,
   FileText,
+  Layers,
+  Loader2,
   Plus,
   Save,
+  Send,
   Shield,
   SlidersHorizontal,
   Upload,
 } from 'lucide-react';
 import { api } from '../api';
-import { CLEARANCE_OPTIONS } from '../constants';
+import {
+  CLEARANCE_OPTIONS,
+  DEFAULT_FOLLOWUP_DAYS,
+  SCRAPE_SOURCES,
+} from '../constants';
 import { formatFullDateTime } from '../utils/format';
 import TagChipInput from './TagChipInput';
+
+const DEFAULT_ENABLED_SOURCES = {
+  jobspy: true,
+  builtin: true,
+  watchlists: true,
+  remotive: true,
+  usajobs: true,
+};
+
+function mergeEnabledSources(raw) {
+  const merged = { ...DEFAULT_ENABLED_SOURCES };
+  if (raw && typeof raw === 'object') {
+    for (const source of SCRAPE_SOURCES) {
+      if (typeof raw[source.id] === 'boolean') {
+        merged[source.id] = raw[source.id];
+      }
+    }
+  }
+  return merged;
+}
 
 const QUICK_BLOCKED_TITLES = [
   'Senior',
@@ -61,10 +90,15 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
     company_watchlists: [],
     confidence_threshold: 80,
     notification_threshold: null,
+    webhook_url: '',
+    enabled_sources: { ...DEFAULT_ENABLED_SOURCES },
+    followup_days: DEFAULT_FOLLOWUP_DAYS,
     lookback_hours: 48,
     global_scoring_notes: '',
     clearance_status: 'None',
   });
+  const [webhookTesting, setWebhookTesting] = useState(false);
+  const [webhookStatus, setWebhookStatus] = useState(null); // { type: 'ok'|'err', text }
 
   // Resume state
   const [resumeLoading, setResumeLoading] = useState(true);
@@ -108,6 +142,12 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
             : [],
           confidence_threshold: loadedThreshold,
           notification_threshold: loadedNotify,
+          webhook_url: typeof cfg.webhook_url === 'string' ? cfg.webhook_url : '',
+          enabled_sources: mergeEnabledSources(cfg.enabled_sources),
+          followup_days:
+            typeof cfg.followup_days === 'number' && !Number.isNaN(cfg.followup_days)
+              ? Math.min(90, Math.max(1, Math.round(cfg.followup_days)))
+              : DEFAULT_FOLLOWUP_DAYS,
           lookback_hours:
             typeof cfg.lookback_hours === 'number' ? cfg.lookback_hours : 48,
           global_scoring_notes: cfg.global_scoring_notes ?? '',
@@ -162,6 +202,13 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
       ? config.clearance_status
       : 'None';
 
+    const trimmedWebhook = String(config.webhook_url || '').trim();
+    const clampedFollowupDays = Math.min(
+      90,
+      Math.max(1, parseInt(config.followup_days, 10) || DEFAULT_FOLLOWUP_DAYS)
+    );
+    const nextEnabledSources = mergeEnabledSources(config.enabled_sources);
+
     try {
       const updated = await api.updateConfig({
         target_roles: config.target_roles,
@@ -171,6 +218,9 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
         company_watchlists: config.company_watchlists,
         confidence_threshold: clampedThreshold,
         notification_threshold: clampedNotifyThreshold,
+        webhook_url: trimmedWebhook || null,
+        enabled_sources: nextEnabledSources,
+        followup_days: clampedFollowupDays,
         lookback_hours: parsedLookback,
         global_scoring_notes: config.global_scoring_notes,
         clearance_status: validClearance,
@@ -188,6 +238,12 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
           typeof updated.notification_threshold === 'number'
             ? updated.notification_threshold
             : null,
+        webhook_url: typeof updated.webhook_url === 'string' ? updated.webhook_url : '',
+        enabled_sources: mergeEnabledSources(updated.enabled_sources),
+        followup_days:
+          typeof updated.followup_days === 'number'
+            ? updated.followup_days
+            : DEFAULT_FOLLOWUP_DAYS,
         lookback_hours: updated.lookback_hours,
         global_scoring_notes: updated.global_scoring_notes || '',
         clearance_status: CLEARANCE_OPTIONS.includes(updated.clearance_status)
@@ -292,6 +348,43 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
       return { ...prev, blocked_titles: [...prev.blocked_titles, token] };
     });
   };
+
+  const handleToggleEnabledSource = (sourceId) => {
+    setConfig((prev) => ({
+      ...prev,
+      enabled_sources: {
+        ...mergeEnabledSources(prev.enabled_sources),
+        [sourceId]: !mergeEnabledSources(prev.enabled_sources)[sourceId],
+      },
+    }));
+  };
+
+  const handleTestWebhook = async () => {
+    const trimmed = String(config.webhook_url || '').trim();
+    setWebhookTesting(true);
+    setWebhookStatus(null);
+    try {
+      const res = await api.testWebhook(trimmed || null);
+      const providerLabel = res?.provider ? ` (${res.provider})` : '';
+      setWebhookStatus({
+        type: 'ok',
+        text: `${res?.detail || 'Test webhook delivered.'}${providerLabel}`,
+      });
+    } catch (err) {
+      setWebhookStatus({
+        type: 'err',
+        text: err?.message || 'Webhook test failed.',
+      });
+    } finally {
+      setWebhookTesting(false);
+    }
+  };
+
+  const effectiveAlertThreshold =
+    config.notification_threshold !== null &&
+    config.notification_threshold !== undefined
+      ? config.notification_threshold
+      : config.confidence_threshold;
 
   return (
     <div className="mx-auto w-full max-w-7xl px-4 py-6 lg:px-6">
@@ -405,12 +498,12 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
               <TagChipInput
                 id="cfg-company-watchlists"
                 label="Company Watchlists (Optional)"
-                description="Enter greenhouse:<slug>, lever:<slug>, ashby:<slug>, or paste full public board URLs — zero API keys required."
+                description="Enter greenhouse:<slug>, lever:<slug>, ashby:<slug>, smartrecruiters:<slug>, or paste full public board URLs — zero API keys required."
                 values={config.company_watchlists}
                 onChange={(vals) =>
                   setConfig((prev) => ({ ...prev, company_watchlists: vals }))
                 }
-                placeholder="e.g. greenhouse:stripe, lever:netflix, ashby:linear"
+                placeholder="e.g. greenhouse:stripe, lever:netflix, ashby:linear, smartrecruiters:visa"
                 splitOnComma
                 chipTone="sky"
               />
@@ -613,6 +706,178 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
                     </div>
                   )}
                 </div>
+              </div>
+
+              {/* Board Sources Toggle Grid */}
+              <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Layers className="h-3.5 w-3.5 text-zinc-500" />
+                    <span className="text-xs font-medium uppercase tracking-wider text-zinc-400">
+                      Board Sources
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-zinc-500 tabular-nums">
+                    {
+                      SCRAPE_SOURCES.filter(
+                        (s) => mergeEnabledSources(config.enabled_sources)[s.id]
+                      ).length
+                    }
+                    /{SCRAPE_SOURCES.length} enabled
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {SCRAPE_SOURCES.map((source) => {
+                    const enabled = Boolean(
+                      mergeEnabledSources(config.enabled_sources)[source.id]
+                    );
+                    return (
+                      <div
+                        key={source.id}
+                        className={`flex items-start justify-between gap-2.5 rounded-lg border px-3 py-2 transition-colors ${
+                          enabled
+                            ? 'border-zinc-700/80 bg-zinc-900/80'
+                            : 'border-zinc-800/70 bg-zinc-950/60 opacity-70'
+                        }`}
+                      >
+                        <div className="min-w-0 leading-snug">
+                          <div className="text-xs font-medium text-zinc-200">
+                            {source.label}
+                          </div>
+                          <div className="text-[11px] text-zinc-500">
+                            {source.description}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          aria-label={`Toggle ${source.label} source`}
+                          onClick={() => handleToggleEnabledSource(source.id)}
+                          className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                            enabled
+                              ? 'border-sky-400/60 bg-sky-500'
+                              : 'border-zinc-700 bg-zinc-800'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                              enabled ? 'translate-x-4' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] leading-relaxed text-zinc-500">
+                  Defaults used by scheduled/CLI runs and Run Scrape. USAJOBS also requires{' '}
+                  <code className="font-mono text-zinc-400">USAJOBS_API_KEY</code> and{' '}
+                  <code className="font-mono text-zinc-400">USAJOBS_EMAIL</code> in{' '}
+                  <code className="font-mono text-zinc-400">.env</code>.
+                </p>
+              </div>
+
+              {/* Follow-Up Reminder (Days) */}
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="cfg-followup-days"
+                  className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-zinc-400"
+                >
+                  <Clock className="h-3.5 w-3.5 text-zinc-500" />
+                  <span>Follow-Up Reminder (Days)</span>
+                </label>
+                <div className="flex items-center gap-3">
+                  <input
+                    id="cfg-followup-days"
+                    type="number"
+                    min={1}
+                    max={90}
+                    step={1}
+                    value={config.followup_days}
+                    onChange={(e) =>
+                      setConfig((prev) => ({
+                        ...prev,
+                        followup_days: e.target.value,
+                      }))
+                    }
+                    className="w-24 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 tabular-nums focus:border-sky-500/60 focus:outline-none focus:ring-1 focus:ring-sky-500/30"
+                  />
+                  <p className="text-[11px] leading-relaxed text-zinc-500">
+                    Highlights <span className="text-zinc-300">Applied</span> and{' '}
+                    <span className="text-zinc-300">Waiting</span> cards after this many inactive days (1–90).
+                  </p>
+                </div>
+              </div>
+
+              {/* Webhook Alerts (Optional) */}
+              <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+                <div className="flex items-center gap-1.5">
+                  <Bell className="h-3.5 w-3.5 text-zinc-500" />
+                  <label
+                    htmlFor="cfg-webhook-url"
+                    className="text-xs font-medium uppercase tracking-wider text-zinc-400"
+                  >
+                    Webhook Alerts (Optional)
+                  </label>
+                </div>
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    id="cfg-webhook-url"
+                    type="url"
+                    value={config.webhook_url}
+                    onChange={(e) => {
+                      setConfig((prev) => ({
+                        ...prev,
+                        webhook_url: e.target.value,
+                      }));
+                      if (webhookStatus) setWebhookStatus(null);
+                    }}
+                    placeholder="https://discord.com/api/webhooks/… or Slack / ntfy URL"
+                    className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500/60 focus:outline-none focus:ring-1 focus:ring-sky-500/30"
+                  />
+                  <button
+                    type="button"
+                    disabled={webhookTesting}
+                    onClick={handleTestWebhook}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
+                  >
+                    {webhookTesting ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Testing…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Send className="h-3.5 w-3.5 text-sky-400" />
+                        <span>Test Webhook</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <p className="text-[11px] leading-relaxed text-zinc-500">
+                  Sends Discord, Slack, or ntfy alerts when new jobs score ≥{' '}
+                  <span className="font-semibold text-zinc-300 tabular-nums">
+                    {effectiveAlertThreshold}
+                  </span>{' '}
+                  (uses {config.notification_threshold !== null ? 'Alert Threshold' : 'Confidence Threshold'}). Leave blank to disable.
+                </p>
+                {webhookStatus && (
+                  <div
+                    className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-[11px] font-medium ${
+                      webhookStatus.type === 'ok'
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                        : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                    }`}
+                  >
+                    {webhookStatus.type === 'ok' ? (
+                      <Check className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="break-words">{webhookStatus.text}</span>
+                  </div>
+                )}
               </div>
 
               {/* Global Scoring Notes */}

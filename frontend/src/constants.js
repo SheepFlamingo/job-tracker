@@ -69,6 +69,36 @@ export const STATUS_LABELS = {
 
 export const AGING_DAYS_THRESHOLD = 7;
 
+export const DEFAULT_FOLLOWUP_DAYS = 7;
+
+export const SCRAPE_SOURCES = [
+  {
+    id: 'jobspy',
+    label: 'JobSpy',
+    description: 'Indeed, Glassdoor, LinkedIn, ZipRecruiter',
+  },
+  {
+    id: 'builtin',
+    label: 'Built In',
+    description: 'Regional Built In boards',
+  },
+  {
+    id: 'watchlists',
+    label: 'Watchlists',
+    description: 'Greenhouse, Lever, Ashby & SmartRecruiters',
+  },
+  {
+    id: 'remotive',
+    label: 'Remotive',
+    description: 'Free remote-only public JSON API',
+  },
+  {
+    id: 'usajobs',
+    label: 'USAJOBS',
+    description: 'Opt-in federal API (requires .env keys)',
+  },
+];
+
 export const CLEARANCE_OPTIONS = [
   'None',
   'Public Trust',

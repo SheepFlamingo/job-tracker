@@ -2,9 +2,32 @@
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 WorkMode = Literal["Remote", "Hybrid", "Onsite", "Unknown"]
+
+SourceKey = Literal["jobspy", "builtin", "watchlists", "usajobs", "remotive"]
+
+DEFAULT_ENABLED_SOURCES: dict[SourceKey, bool] = {
+    "jobspy": True,
+    "builtin": True,
+    "watchlists": True,
+    "usajobs": True,
+    "remotive": True,
+}
+
+
+def _validate_optional_http_url(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("URL must be a string")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not cleaned.lower().startswith(("http://", "https://")):
+        raise ValueError("URL must start with http:// or https://")
+    return cleaned
 
 JobStatus = Literal[
     "Inbox",
@@ -101,6 +124,29 @@ class ConfigUpdate(BaseModel):
     clearance_status: ClearanceStatus = "None"
     company_watchlists: list[str] = Field(default_factory=list)
     notification_threshold: Optional[int] = Field(default=None, ge=50, le=100)
+    webhook_url: Optional[str] = None
+    enabled_sources: dict[SourceKey, bool] = Field(
+        default_factory=lambda: dict(DEFAULT_ENABLED_SOURCES)
+    )
+    followup_days: int = Field(default=7, ge=1, le=90)
+
+    @field_validator("webhook_url", mode="before")
+    @classmethod
+    def validate_webhook_url(cls, value: Any) -> Optional[str]:
+        return _validate_optional_http_url(value)
+
+    @field_validator("enabled_sources", mode="before")
+    @classmethod
+    def validate_enabled_sources(cls, value: Any) -> dict[SourceKey, bool]:
+        merged: dict[SourceKey, bool] = dict(DEFAULT_ENABLED_SOURCES)
+        if value is None:
+            return merged
+        if not isinstance(value, dict):
+            raise ValueError("enabled_sources must be an object")
+        for key, val in value.items():
+            if key in DEFAULT_ENABLED_SOURCES:
+                merged[key] = bool(val)
+        return merged
 
 
 class ConfigOut(ConfigUpdate):
@@ -146,6 +192,38 @@ class JobOut(BaseModel):
 class JobUpdate(BaseModel):
     status: Optional[JobStatus] = None
     user_notes: Optional[str] = None
+
+
+class ManualJobCreate(BaseModel):
+    url: str = ""
+    description: str = ""
+    title: str = ""
+    company: str = ""
+    location_id: int
+    work_mode: Optional[WorkMode] = None
+
+    @model_validator(mode="after")
+    def validate_manual_job(self) -> "ManualJobCreate":
+        self.url = self.url.strip()
+        self.description = self.description.strip()
+        self.title = self.title.strip()
+        self.company = self.company.strip()
+        if not self.url and not self.description:
+            raise ValueError("Provide either a job URL or a job description.")
+        if self.url and not self.url.lower().startswith(("http://", "https://")):
+            raise ValueError("URL must start with http:// or https://")
+        return self
+
+
+class JobBulkStatusRequest(BaseModel):
+    job_ids: list[int] = Field(..., min_length=1)
+    status: JobStatus
+
+
+class JobBulkStatusResponse(BaseModel):
+    updated_count: int
+    updated_ids: list[int]
+    status: JobStatus
 
 
 class JobBatchItem(BaseModel):
@@ -219,18 +297,35 @@ class ScrapeStartRequest(BaseModel):
     hours: Optional[int] = Field(default=None, ge=1, le=720)
     location: Optional[str] = None
     sites: Optional[str] = None
+    sources: Optional[list[SourceKey]] = None
     results: Optional[int] = Field(default=None, ge=1, le=100)
     dry_run: bool = False
 
 
 class ScrapeStatusOut(BaseModel):
     running: bool
+    cancelled: bool = False
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
     exit_code: Optional[int] = None
     last_line: str = ""
     logs: list[str] = Field(default_factory=list)
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class WebhookTestRequest(BaseModel):
+    webhook_url: Optional[str] = None
+
+    @field_validator("webhook_url", mode="before")
+    @classmethod
+    def validate_webhook_url(cls, value: Any) -> Optional[str]:
+        return _validate_optional_http_url(value)
+
+
+class WebhookTestResponse(BaseModel):
+    ok: bool
+    provider: Literal["discord", "slack", "ntfy"]
+    detail: str
 
 
 class AnalyticsScope(BaseModel):

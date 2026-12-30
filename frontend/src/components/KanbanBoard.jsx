@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   DndContext,
   DragOverlay,
@@ -9,12 +9,45 @@ import {
   useSensor,
   useSensors,
 } from '@dnd-kit/core';
-import { ArrowUpDown, Clock, DollarSign, Globe, Search, ShieldAlert, X } from 'lucide-react';
-import { ACTIVE_STATUSES, KANBAN_COLUMNS } from '../constants';
-import { formatSourceBoard, isJobAging, sortColumnJobs } from '../utils/format';
+import {
+  Archive,
+  ArrowUpDown,
+  Bell,
+  CheckSquare,
+  Clock,
+  DollarSign,
+  EyeOff,
+  Globe,
+  Search,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
+import {
+  ACTIVE_STATUSES,
+  DEFAULT_FOLLOWUP_DAYS,
+  KANBAN_COLUMNS,
+} from '../constants';
+import {
+  formatSourceBoard,
+  isJobAging,
+  needsFollowUp,
+  sortColumnJobs,
+} from '../utils/format';
 import JobCard, { JobCardContent } from './JobCard';
 
-function KanbanColumn({ column, jobs, sortBy = 'score', onSelectJob, onIgnoreJob }) {
+function KanbanColumn({
+  column,
+  jobs,
+  sortBy = 'score',
+  followupDays = DEFAULT_FOLLOWUP_DAYS,
+  onSelectJob,
+  onIgnoreJob,
+  selectable = false,
+  selectedIds = null,
+  onToggleSelect,
+  onToggleSelectMode,
+  showSelectToggle = false,
+}) {
   const { isOver, setNodeRef } = useDroppable({
     id: column.id,
   });
@@ -32,6 +65,11 @@ function KanbanColumn({ column, jobs, sortBy = 'score', onSelectJob, onIgnoreJob
   const agingCount =
     column.id === 'Inbox'
       ? sortedJobs.filter((j) => isJobAging(j)).length
+      : 0;
+
+  const followupCount =
+    column.id === 'Applied' || column.id === 'Waiting'
+      ? sortedJobs.filter((j) => needsFollowUp(j, followupDays)).length
       : 0;
 
   return (
@@ -53,6 +91,28 @@ function KanbanColumn({ column, jobs, sortBy = 'score', onSelectJob, onIgnoreJob
           </h2>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
+          {showSelectToggle && (
+            <button
+              type="button"
+              onClick={onToggleSelectMode}
+              className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors cursor-pointer ${
+                selectable
+                  ? 'border-sky-500/50 bg-sky-500/20 text-sky-200 hover:bg-sky-500/30'
+                  : 'border-zinc-700/80 bg-zinc-800/70 text-zinc-300 hover:border-zinc-600 hover:text-zinc-100'
+              }`}
+            >
+              {selectable ? 'Done' : 'Select'}
+            </button>
+          )}
+          {followupCount > 0 && (
+            <span
+              title={`${followupCount} job(s) waiting ≥ ${followupDays}d — follow up`}
+              className="inline-flex items-center gap-0.5 rounded-full border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums"
+            >
+              <Bell className="h-2.5 w-2.5" />
+              {followupCount}
+            </span>
+          )}
           {agingCount > 0 && (
             <span
               title={`${agingCount} aging job(s) (7–13 days inactive)`}
@@ -106,8 +166,12 @@ function KanbanColumn({ column, jobs, sortBy = 'score', onSelectJob, onIgnoreJob
                 )}
               <JobCard
                 job={job}
+                followupDays={followupDays}
                 onSelect={onSelectJob}
                 onIgnore={onIgnoreJob}
+                selectable={selectable}
+                selected={Boolean(selectedIds?.has(job.id))}
+                onToggleSelect={onToggleSelect}
               />
             </React.Fragment>
           ))
@@ -128,9 +192,11 @@ function columnCollisionDetection(args) {
 export default function KanbanBoard({
   jobs = [],
   loading,
+  followupDays = DEFAULT_FOLLOWUP_DAYS,
   onMoveJob,
   onSelectJob,
   onIgnoreJob,
+  onBulkUpdateJobs,
 }) {
   const [activeJob, setActiveJob] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -139,6 +205,9 @@ export default function KanbanBoard({
   const [hasSalaryOnly, setHasSalaryOnly] = useState(false);
   const [boardFilter, setBoardFilter] = useState('All');
   const [sortBy, setSortBy] = useState('score');
+  const [inboxSelectMode, setInboxSelectMode] = useState(false);
+  const [selectedInboxIds, setSelectedInboxIds] = useState(() => new Set());
+  const [bulkSubmitting, setBulkSubmitting] = useState(false);
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -199,6 +268,78 @@ export default function KanbanBoard({
     }
     return map;
   }, [filteredJobs]);
+
+  const visibleInboxJobs = jobsByColumn.Inbox || [];
+
+  useEffect(() => {
+    if (!inboxSelectMode) return;
+    if (visibleInboxJobs.length === 0) {
+      setInboxSelectMode(false);
+      setSelectedInboxIds(new Set());
+      return;
+    }
+    const validIds = new Set(visibleInboxJobs.map((j) => j.id));
+    setSelectedInboxIds((prev) => {
+      let changed = false;
+      const next = new Set();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [inboxSelectMode, visibleInboxJobs]);
+
+  const selectedInboxJobs = useMemo(
+    () => visibleInboxJobs.filter((j) => selectedInboxIds.has(j.id)),
+    [visibleInboxJobs, selectedInboxIds]
+  );
+
+  const handleToggleSelectMode = () => {
+    setInboxSelectMode((prev) => {
+      if (prev) setSelectedInboxIds(new Set());
+      return !prev;
+    });
+  };
+
+  const handleToggleInboxJob = (job) => {
+    setSelectedInboxIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(job.id)) {
+        next.delete(job.id);
+      } else {
+        next.add(job.id);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectAllInbox = () => {
+    setSelectedInboxIds(new Set(visibleInboxJobs.map((j) => j.id)));
+  };
+
+  const handleClearInboxSelection = () => {
+    setSelectedInboxIds(new Set());
+  };
+
+  const handleBulkAction = async (nextStatus) => {
+    if (!onBulkUpdateJobs || selectedInboxJobs.length === 0 || bulkSubmitting) {
+      return;
+    }
+    setBulkSubmitting(true);
+    try {
+      await onBulkUpdateJobs(selectedInboxJobs, nextStatus);
+      setSelectedInboxIds(new Set());
+      setInboxSelectMode(false);
+    } catch {
+      // Parent handles rollback & error toast; keep selection so user can retry
+    } finally {
+      setBulkSubmitting(false);
+    }
+  };
 
   const handleDragStart = (event) => {
     const dragged = event.active?.data?.current?.job || null;
@@ -375,6 +516,65 @@ export default function KanbanBoard({
         </div>
       </div>
 
+      {/* Bulk Inbox Selection Bar */}
+      {inboxSelectMode && (
+        <div className="sticky top-[57px] z-20 mx-4 mb-2 lg:mx-6 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-sky-500/40 bg-zinc-900/95 px-3.5 py-2 shadow-lg backdrop-blur-md">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-sky-300 tabular-nums">
+              <CheckSquare className="h-3.5 w-3.5" />
+              <span>{selectedInboxJobs.length} selected</span>
+            </span>
+            <span className="text-zinc-700">|</span>
+            <button
+              type="button"
+              disabled={bulkSubmitting || selectedInboxJobs.length === visibleInboxJobs.length}
+              onClick={handleSelectAllInbox}
+              className="text-xs font-medium text-zinc-300 hover:text-zinc-100 disabled:text-zinc-600 disabled:cursor-not-allowed cursor-pointer"
+            >
+              Select All
+            </button>
+            <button
+              type="button"
+              disabled={bulkSubmitting || selectedInboxJobs.length === 0}
+              onClick={handleClearInboxSelection}
+              className="text-xs font-medium text-zinc-400 hover:text-zinc-200 disabled:text-zinc-600 disabled:cursor-not-allowed cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={bulkSubmitting || selectedInboxJobs.length === 0}
+              onClick={() => handleBulkAction('Archived')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <Archive className="h-3.5 w-3.5" />
+              <span>Archive ({selectedInboxJobs.length})</span>
+            </button>
+            <button
+              type="button"
+              disabled={bulkSubmitting || selectedInboxJobs.length === 0}
+              onClick={() => handleBulkAction('Ignored')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-xs font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <EyeOff className="h-3.5 w-3.5" />
+              <span>Ignore ({selectedInboxJobs.length})</span>
+            </button>
+            <button
+              type="button"
+              disabled={bulkSubmitting}
+              onClick={handleToggleSelectMode}
+              className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-45 cursor-pointer"
+              aria-label="Exit select mode"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Kanban Columns */}
       {loading ? (
         <div className="flex flex-1 gap-3.5 overflow-x-auto px-4 pb-6 pt-2 lg:px-6">
@@ -398,22 +598,39 @@ export default function KanbanBoard({
           onDragCancel={() => setActiveJob(null)}
         >
           <div className="flex flex-1 gap-3.5 overflow-x-auto px-4 pb-6 pt-2 lg:px-6 items-start">
-            {KANBAN_COLUMNS.map((column) => (
-              <KanbanColumn
-                key={column.id}
-                column={column}
-                jobs={jobsByColumn[column.id] || []}
-                sortBy={sortBy}
-                onSelectJob={onSelectJob}
-                onIgnoreJob={onIgnoreJob}
-              />
-            ))}
+            {KANBAN_COLUMNS.map((column) => {
+              const isInbox = column.id === 'Inbox';
+              return (
+                <KanbanColumn
+                  key={column.id}
+                  column={column}
+                  jobs={jobsByColumn[column.id] || []}
+                  sortBy={sortBy}
+                  followupDays={followupDays}
+                  onSelectJob={onSelectJob}
+                  onIgnoreJob={onIgnoreJob}
+                  selectable={isInbox && inboxSelectMode}
+                  selectedIds={isInbox ? selectedInboxIds : null}
+                  onToggleSelect={isInbox ? handleToggleInboxJob : undefined}
+                  showSelectToggle={
+                    isInbox &&
+                    Boolean(onBulkUpdateJobs) &&
+                    (visibleInboxJobs.length > 0 || inboxSelectMode)
+                  }
+                  onToggleSelectMode={isInbox ? handleToggleSelectMode : undefined}
+                />
+              );
+            })}
           </div>
 
           <DragOverlay dropAnimation={{ duration: 180, easing: 'ease' }}>
             {activeJob ? (
               <div className="w-[290px]">
-                <JobCardContent job={activeJob} isOverlay />
+                <JobCardContent
+                  job={activeJob}
+                  followupDays={followupDays}
+                  isOverlay
+                />
               </div>
             ) : null}
           </DragOverlay>

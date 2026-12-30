@@ -29,6 +29,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "clearance_status": "None",
     "company_watchlists": [],
     "notification_threshold": None,
+    "webhook_url": None,
+    "enabled_sources": {
+        "jobspy": True,
+        "builtin": True,
+        "watchlists": True,
+        "usajobs": True,
+        "remotive": True,
+    },
+    "followup_days": 7,
 }
 
 DEFAULT_RESUME_FILENAME = "resume_template.md"

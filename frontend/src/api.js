@@ -76,6 +76,13 @@ export const api = {
   },
   updateJob: (id, payload) =>
     request(`/api/jobs/${id}`, { method: 'PATCH', body: payload }),
+  createManualJob: (payload) =>
+    request('/api/jobs/manual', { method: 'POST', body: payload }),
+  bulkUpdateJobStatus: (job_ids, status) =>
+    request('/api/jobs/bulk-status', {
+      method: 'POST',
+      body: { job_ids, status },
+    }),
 
   // Config
   getConfig: () => request('/api/config'),
@@ -96,7 +103,10 @@ export const api = {
   getRuns: (limit = 20) => request(`/api/runs?limit=${encodeURIComponent(limit)}`),
   startScrape: (payload = {}) =>
     request('/api/scrape/start', { method: 'POST', body: payload }),
+  stopScrape: () => request('/api/scrape/stop', { method: 'POST' }),
   getScrapeStatus: () => request('/api/scrape/status'),
+  testWebhook: (webhook_url = null) =>
+    request('/api/webhook/test', { method: 'POST', body: { webhook_url } }),
 
   // Analytics
   getAnalytics: ({ location_id, days } = {}) => {
