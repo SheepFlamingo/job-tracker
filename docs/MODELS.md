@@ -87,22 +87,45 @@ Docker Desktop's `--profile local-gpu` uses the NVIDIA Container Toolkit (**NVID
 
 ### C. macOS Apple Silicon (Recommended: Native Ollama for Metal GPU Speed)
 
-Docker Desktop on macOS runs a Linux VM and cannot pass Apple Metal GPU acceleration into containers. For **5–10× faster scoring** on M1/M2/M3/M4 Macs:
+Docker Desktop on macOS runs a Linux VM and cannot pass Apple Metal GPU acceleration into containers. For **5–10× faster scoring** on M1/M2/M3/M4 Macs, keep Ollama running natively on macOS and point the `job-tracker` container to `http://host.docker.internal:11434`.
 
-1. Install Ollama natively on macOS from [ollama.com](https://ollama.com/download) (or `brew install ollama`) and pull your tier's model:
+#### Automatic Setup (Recommended)
+Run `./start.sh` and pick Option **`1`** (the default on macOS). The script automatically:
+1. Launches **Docker Desktop** if it isn't running yet.
+2. Starts native macOS **Ollama** (opening `Ollama.app`, starting `brew services start ollama`, or launching `ollama serve`).
+3. Pulls `LOCAL_LLM_MODEL` (default `qwen3:4b`) if it isn't already installed.
+4. Builds/starts the `job-tracker` container and verifies `http://host.docker.internal:11434/api/tags` is reachable from inside Docker.
+
+#### Manual Setup
+1. Install Ollama natively on macOS from [ollama.com](https://ollama.com/download) (or `brew install ollama`), **start the daemon**, and pull your tier's model:
    ```bash
-   ollama pull qwen3:8b   # or qwen3:4b on 8 GB Macs
+   # Start Ollama (choose whichever matches how you installed it):
+   open -a Ollama                  # if installed via Ollama.app
+   # or:
+   brew services start ollama      # if installed via Homebrew
+   # or (foreground):
+   ollama serve
+
+   # Pull the model for your Mac:
+   ollama pull qwen3:4b            # 8 GB unified RAM (or fast default)
+   # or:
+   ollama pull qwen3:8b            # 16 GB+ unified RAM
    ```
 2. Set these lines in `.env`:
    ```env
    LLM_PROVIDER=ollama
    LOCAL_LLM_URL=http://host.docker.internal:11434
-   LOCAL_LLM_MODEL=qwen3:8b
+   LOCAL_LLM_MODEL=qwen3:4b
    ```
 3. Launch only the app container (no Docker Ollama profile needed):
    ```bash
    docker compose up -d --build
    ```
+4. **Verify Docker → Host Ollama Connectivity:**
+   ```bash
+   docker compose exec -T app python -c "import urllib.request; print(urllib.request.urlopen('http://host.docker.internal:11434/api/tags', timeout=5).read().decode())"
+   ```
+   > **Troubleshooting:** If the container cannot reach `http://host.docker.internal:11434`, ensure Ollama is running and not blocked by a local firewall. When bound strictly to `127.0.0.1`, restart Ollama with `OLLAMA_HOST=0.0.0.0` so the Docker Desktop bridge can connect.
 
 ### D. Cloud API Option (Zero Local Downloads)
 

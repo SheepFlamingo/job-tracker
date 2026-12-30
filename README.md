@@ -42,7 +42,7 @@ A self-hosted, single-user, privacy-first job search & Kanban tracker built for 
 ./start.sh        # (if downloaded as a ZIP: chmod +x start.sh)
 ```
 
-The launcher creates `.env`, asks one question to match your hardware (GPU / CPU / Mac Metal / Cloud API key), pulls the right model if using local Ollama, and starts the stack.
+The launcher creates `.env`, asks one question to match your hardware (GPU / CPU / Mac Metal / Cloud API key), starts Docker Desktop if needed, pulls the right model (and on macOS, automatically starts native Ollama and verifies `http://host.docker.internal:11434` connectivity from inside Docker), and starts the stack.
 
 ### Option B: Direct Docker Compose Commands
 
@@ -57,7 +57,7 @@ The launcher creates `.env`, asks one question to match your hardware (GPU / CPU
 | **Windows / Linux with NVIDIA GPU** *(4–12 GB+ VRAM)* | `docker compose --profile local-gpu up -d --build` | `qwen3:4b` *(or `qwen3:8b` on 8 GB+ VRAM)* |
 | **Budget AMD GPU** *(e.g., AMD Radeon RX 570 4/8 GB)* | `docker compose up -d --build` *(w/ native Vulkan Ollama)* or `--profile local-cpu` | `qwen3:1.7b` (4 GB) / `qwen3:4b` (8 GB) — see [docs/MODELS.md](./docs/MODELS.md) |
 | **No GPU (CPU-only laptop/PC)** | `docker compose --profile local-cpu up -d --build` | Set `LOCAL_LLM_MODEL=qwen2.5:3b` *(or `qwen3:1.7b` on 8 GB RAM; default `qwen3:4b`)* |
-| **macOS Apple Silicon** *(native Ollama running on Mac)* | `docker compose up -d --build` | Set `LOCAL_LLM_URL=http://host.docker.internal:11434` |
+| **macOS Apple Silicon** *(auto-managed by `./start.sh`)* | `./start.sh` *(or `docker compose up -d --build` w/ native Ollama)* | `qwen3:4b` *(or `qwen3:8b` on 16 GB+ Macs)*; `LOCAL_LLM_URL=http://host.docker.internal:11434` |
 | **Cloud API** *(OpenAI or Gemini key in `.env`)* | `docker compose up -d --build` | `gpt-4o-mini` or `gemini-helium` |
 
 > **Docker Desktop File Sharing Reminder:** If you store the repo, `DB_HOST_PATH`, or `MODEL_STORAGE_PATH` on a secondary or external drive (e.g., `D:\` / `E:\` on Windows or `/Volumes/...` on macOS), enable that drive in **Docker Desktop → Settings → Resources → File Sharing**.

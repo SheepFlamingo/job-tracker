@@ -1011,17 +1011,22 @@ def test_public_release_packaging_and_hardware_guide_hygiene():
     gitignore_text = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "docs/PROGRESS.md" in gitignore_text
 
-    # 3. docs/MODELS.md covers AMD Radeon RX 570 (both 4 GB & 8 GB VRAM) and valid Docker container names
+    # 3. docs/MODELS.md covers AMD Radeon RX 570 (both 4 GB & 8 GB VRAM), macOS Ollama setup, and valid Docker container names
     models_text = (PROJECT_ROOT / "docs" / "MODELS.md").read_text(encoding="utf-8")
     assert "RX 570" in models_text
     assert "4 GB" in models_text and "8 GB" in models_text
     assert "OLLAMA_VULKAN=1" in models_text
+    assert "brew services start ollama" in models_text
+    assert "host.docker.internal:11434/api/tags" in models_text
     assert "docker exec job-tracker-ollama " not in models_text
 
-    # 3. start.sh must use LF line endings (no CRLF) so macOS/Linux shells execute cleanly
+    # 4. start.sh must use LF line endings (no CRLF), avoid python3 -c, and automate host Ollama checks
     start_sh_bytes = (PROJECT_ROOT / "start.sh").read_bytes()
     assert b"\r\n" not in start_sh_bytes
     assert b"python3 -c" not in start_sh_bytes
+    start_sh_text = start_sh_bytes.decode("utf-8")
+    assert "ensure_host_ollama" in start_sh_text
+    assert "ollama pull" in start_sh_text
 
     # 4. .gitattributes enforces LF on shell scripts
     gitattributes = (PROJECT_ROOT / ".gitattributes").read_text(encoding="utf-8")
