@@ -98,6 +98,19 @@ export const api = {
     request('/api/scrape/start', { method: 'POST', body: payload }),
   getScrapeStatus: () => request('/api/scrape/status'),
 
+  // Analytics
+  getAnalytics: ({ location_id, days } = {}) => {
+    const params = new URLSearchParams();
+    if (location_id !== undefined && location_id !== null) {
+      params.set('location_id', String(location_id));
+    }
+    if (days !== undefined && days !== null) {
+      params.set('days', String(days));
+    }
+    const qs = params.toString();
+    return request(`/api/analytics${qs ? `?${qs}` : ''}`);
+  },
+
   // Export
   getExportUrl: ({ format = 'csv', location_id, include_archived = false } = {}) => {
     const params = new URLSearchParams();

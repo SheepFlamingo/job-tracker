@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bell,
   Check,
   FileText,
   Plus,
@@ -57,7 +58,9 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
     experience_range: '',
     blocked_titles: [],
     blocked_cohorts: [],
+    company_watchlists: [],
     confidence_threshold: 80,
+    notification_threshold: null,
     lookback_hours: 48,
     global_scoring_notes: '',
     clearance_status: 'None',
@@ -86,15 +89,25 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
           api.getResume(),
         ]);
         if (cancelled) return;
+        const loadedThreshold =
+          typeof cfg.confidence_threshold === 'number'
+            ? cfg.confidence_threshold
+            : 80;
+        const loadedNotify =
+          typeof cfg.notification_threshold === 'number' &&
+          !Number.isNaN(cfg.notification_threshold)
+            ? Math.min(100, Math.max(loadedThreshold, Math.round(cfg.notification_threshold)))
+            : null;
         setConfig({
           target_roles: Array.isArray(cfg.target_roles) ? cfg.target_roles : [],
           experience_range: cfg.experience_range ?? '',
           blocked_titles: Array.isArray(cfg.blocked_titles) ? cfg.blocked_titles : [],
           blocked_cohorts: Array.isArray(cfg.blocked_cohorts) ? cfg.blocked_cohorts : [],
-          confidence_threshold:
-            typeof cfg.confidence_threshold === 'number'
-              ? cfg.confidence_threshold
-              : 80,
+          company_watchlists: Array.isArray(cfg.company_watchlists)
+            ? cfg.company_watchlists
+            : [],
+          confidence_threshold: loadedThreshold,
+          notification_threshold: loadedNotify,
           lookback_hours:
             typeof cfg.lookback_hours === 'number' ? cfg.lookback_hours : 48,
           global_scoring_notes: cfg.global_scoring_notes ?? '',
@@ -139,6 +152,11 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
       95,
       Math.max(50, Number(config.confidence_threshold) || 80)
     );
+    const clampedNotifyThreshold =
+      config.notification_threshold === null ||
+      config.notification_threshold === undefined
+        ? null
+        : Math.min(100, Math.max(clampedThreshold, Number(config.notification_threshold) || clampedThreshold));
 
     const validClearance = CLEARANCE_OPTIONS.includes(config.clearance_status)
       ? config.clearance_status
@@ -150,7 +168,9 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
         experience_range: config.experience_range.trim(),
         blocked_titles: config.blocked_titles,
         blocked_cohorts: config.blocked_cohorts,
+        company_watchlists: config.company_watchlists,
         confidence_threshold: clampedThreshold,
+        notification_threshold: clampedNotifyThreshold,
         lookback_hours: parsedLookback,
         global_scoring_notes: config.global_scoring_notes,
         clearance_status: validClearance,
@@ -160,7 +180,14 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
         experience_range: updated.experience_range || '',
         blocked_titles: updated.blocked_titles || [],
         blocked_cohorts: updated.blocked_cohorts || [],
+        company_watchlists: Array.isArray(updated.company_watchlists)
+          ? updated.company_watchlists
+          : [],
         confidence_threshold: updated.confidence_threshold,
+        notification_threshold:
+          typeof updated.notification_threshold === 'number'
+            ? updated.notification_threshold
+            : null,
         lookback_hours: updated.lookback_hours,
         global_scoring_notes: updated.global_scoring_notes || '',
         clearance_status: CLEARANCE_OPTIONS.includes(updated.clearance_status)
@@ -375,6 +402,19 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
                 chipTone="amber"
               />
 
+              <TagChipInput
+                id="cfg-company-watchlists"
+                label="Company Watchlists (Optional)"
+                description="Enter greenhouse:<slug>, lever:<slug>, ashby:<slug>, or paste full public board URLs — zero API keys required."
+                values={config.company_watchlists}
+                onChange={(vals) =>
+                  setConfig((prev) => ({ ...prev, company_watchlists: vals }))
+                }
+                placeholder="e.g. greenhouse:stripe, lever:netflix, ashby:linear"
+                splitOnComma
+                chipTone="sky"
+              />
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <label
@@ -458,7 +498,7 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
                 </p>
               </div>
 
-              {/* Confidence Threshold Slider */}
+              {/* Confidence Threshold Slider + Desktop Alert Threshold */}
               <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
                 <div className="flex items-center justify-between">
                   <label
@@ -478,12 +518,18 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
                   max={95}
                   step={1}
                   value={config.confidence_threshold}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextThreshold = Number(e.target.value);
                     setConfig((prev) => ({
                       ...prev,
-                      confidence_threshold: Number(e.target.value),
-                    }))
-                  }
+                      confidence_threshold: nextThreshold,
+                      notification_threshold:
+                        prev.notification_threshold !== null &&
+                        prev.notification_threshold < nextThreshold
+                          ? nextThreshold
+                          : prev.notification_threshold,
+                    }));
+                  }}
                   className="w-full accent-sky-500 cursor-pointer"
                 />
                 <div className="flex justify-between text-[11px] text-zinc-500 tabular-nums">
@@ -491,6 +537,81 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
                   <span>70</span>
                   <span>80 (Default)</span>
                   <span>95 (Strict)</span>
+                </div>
+
+                {/* Desktop Alert Threshold (Optional) */}
+                <div className="mt-3 border-t border-zinc-800/80 pt-3 space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Bell className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                      <span className="text-xs font-medium text-zinc-300 truncate">
+                        Desktop Alert Threshold (Optional)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {config.notification_threshold !== null && (
+                        <span className="rounded-md border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-xs font-semibold text-sky-300 tabular-nums">
+                          ≥ {config.notification_threshold}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={config.notification_threshold !== null}
+                        aria-label="Toggle custom desktop alert threshold"
+                        onClick={() =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            notification_threshold:
+                              prev.notification_threshold === null
+                                ? Math.min(100, Math.max(prev.confidence_threshold, 90))
+                                : null,
+                          }))
+                        }
+                        className={`relative inline-flex h-5 w-9 items-center rounded-full border transition-colors cursor-pointer ${
+                          config.notification_threshold !== null
+                            ? 'border-sky-400/60 bg-sky-500'
+                            : 'border-zinc-700 bg-zinc-800'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                            config.notification_threshold !== null
+                              ? 'translate-x-4'
+                              : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+
+                  {config.notification_threshold === null ? (
+                    <p className="text-[11px] leading-relaxed text-zinc-500">
+                      Notify on any match added to Inbox (≥ {config.confidence_threshold})
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <input
+                        id="cfg-notify-threshold"
+                        type="range"
+                        min={config.confidence_threshold}
+                        max={100}
+                        step={1}
+                        value={config.notification_threshold}
+                        onChange={(e) =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            notification_threshold: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full accent-sky-500 cursor-pointer"
+                      />
+                      <div className="flex justify-between text-[11px] text-zinc-500 tabular-nums">
+                        <span>{config.confidence_threshold} (Inbox min)</span>
+                        <span>100</span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 

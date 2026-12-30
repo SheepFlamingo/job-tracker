@@ -40,11 +40,15 @@ except ImportError:  # pragma: no cover
     genai = None  # type: ignore[assignment]
 
 if __package__:
+    from .ats_scraper import scrape_company_watchlists
     from .builtin_scraper import scrape_builtin
     from .notify import send_notification
+    from .usajobs_scraper import scrape_usajobs
 else:
+    from ats_scraper import scrape_company_watchlists  # type: ignore[no-redef]
     from builtin_scraper import scrape_builtin  # type: ignore[no-redef]
     from notify import send_notification  # type: ignore[no-redef]
+    from usajobs_scraper import scrape_usajobs  # type: ignore[no-redef]
 
 
 DEFAULT_API_URL = "http://localhost:8000"
@@ -1415,12 +1419,46 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             f"(default: GEMINI_FALLBACK_MODELS env var or {','.join(DEFAULT_GEMINI_FALLBACK_MODELS)})."
         ),
     )
+    parser.add_argument(
+        "--notify-threshold",
+        type=int,
+        default=None,
+        help="Minimum confidence score (50-100) required to fire a desktop notification.",
+    )
+    parser.add_argument(
+        "--test-notify",
+        action="store_true",
+        help="Send a test desktop notification immediately and exit without calling backend or scrapers.",
+    )
     args = parser.parse_args(argv)
     if args.hours is not None and args.hours < 1:
         parser.error("--hours must be >= 1")
     if args.results < 1:
         parser.error("--results must be >= 1")
+    if args.notify_threshold is not None and not (50 <= args.notify_threshold <= 100):
+        parser.error("--notify-threshold must be between 50 and 100")
     return args
+
+
+def select_notifiable_jobs(
+    jobs_payload: list[dict[str, Any]],
+    config: dict[str, Any],
+    cli_notify_threshold: Optional[int] = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Return ``(notifiable_jobs, effective_threshold)`` for host desktop notifications."""
+    if cli_notify_threshold is not None:
+        effective_threshold = int(cli_notify_threshold)
+    elif config.get("notification_threshold") is not None:
+        effective_threshold = int(config["notification_threshold"])
+    else:
+        effective_threshold = int(config.get("confidence_threshold", 80))
+
+    notifiable = [
+        job
+        for job in jobs_payload
+        if int(job.get("confidence_score", 0)) >= effective_threshold
+    ]
+    return notifiable, effective_threshold
 
 
 def _preflight_health_check(api_url: str) -> bool:
@@ -1510,14 +1548,26 @@ def run_worker(argv: Optional[list[str]] = None) -> int:
     _load_environment()
     args = parse_args(argv)
 
+    api_url = (args.api_url or os.getenv("API_BASE_URL") or DEFAULT_API_URL).strip().rstrip("/")
+    if args.test_notify:
+        sent = send_notification(
+            "Job Tracker: Test Alert",
+            "Desktop notifications are working!",
+            url=api_url,
+        )
+        print(
+            "Test notification sent successfully."
+            if sent
+            else "Test notification attempted, but OS notification backend reported failure."
+        )
+        return 0
+
     if requests is None:
         print(
             "ERROR: 'requests' is not installed. Run: pip install -r worker/requirements.txt",
             file=sys.stderr,
         )
         return 1
-
-    api_url = (args.api_url or os.getenv("API_BASE_URL") or DEFAULT_API_URL).strip().rstrip("/")
     llm_provider = (
         args.provider or os.getenv("LLM_PROVIDER") or DEFAULT_LLM_PROVIDER
     ).strip().lower()
@@ -1647,6 +1697,7 @@ def run_worker(argv: Optional[list[str]] = None) -> int:
     gemini_client: Any = None
     gemini_init_failed = False
     made_jobspy_query = False
+    ats_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     if llm_provider == "gemini":
         scorer_label = f"provider=gemini, models={' -> '.join(model_chain)}"
@@ -1770,6 +1821,38 @@ def run_worker(argv: Optional[list[str]] = None) -> int:
             raw_jobs.extend(bi_jobs)
             errors.extend(bi_warnings)
             print(f"-> {len(bi_jobs)} jobs", flush=True)
+
+        # Step 3c: ATS company watchlists (Greenhouse / Lever / Ashby)
+        watchlists = config.get("company_watchlists") or []
+        if watchlists:
+            print(
+                f"[{location_name}] Scraping company watchlists ({len(watchlists)} entries)...",
+                end=" ",
+                flush=True,
+            )
+            ats_jobs, ats_warnings = scrape_company_watchlists(
+                watchlists,
+                location,
+                target_roles,
+                cache=ats_cache,
+            )
+            raw_jobs.extend(ats_jobs)
+            errors.extend(ats_warnings)
+            print(f"-> {len(ats_jobs)} jobs", flush=True)
+
+        # Step 3d: USAJOBS Federal API (opt-in; silent no-op when unconfigured)
+        usa_jobs, usa_warnings = scrape_usajobs(
+            location,
+            target_roles,
+            hours=effective_hours,
+        )
+        if usa_jobs or usa_warnings:
+            print(
+                f"[{location_name}] Scraping USAJOBS... -> {len(usa_jobs)} jobs",
+                flush=True,
+            )
+        raw_jobs.extend(usa_jobs)
+        errors.extend(usa_warnings)
 
         scraped_count += len(raw_jobs)
 
@@ -2027,17 +2110,26 @@ def run_worker(argv: Optional[list[str]] = None) -> int:
         print(f"WARNING: Failed to record scrape run via POST /api/runs: {exc}", file=sys.stderr)
 
     if added_count >= 1:
-        noun = "match" if added_count == 1 else "matches"
-        notif_title = f"Job Tracker: {added_count} new {noun}"
-        top_job = max(jobs_payload, key=lambda j: int(j["confidence_score"])) if jobs_payload else None
-        if top_job:
+        notifiable_jobs, effective_threshold = select_notifiable_jobs(
+            jobs_payload,
+            config,
+            cli_notify_threshold=args.notify_threshold,
+        )
+        if notifiable_jobs:
+            count = len(notifiable_jobs)
+            noun = "match" if count == 1 else "matches"
+            threshold_note = (
+                f" (>= {effective_threshold}%)"
+                if effective_threshold > int(config.get("confidence_threshold", 80))
+                else ""
+            )
+            notif_title = f"Job Tracker: {count} new {noun}{threshold_note}"
+            top_job = max(notifiable_jobs, key=lambda j: int(j["confidence_score"]))
             notif_msg = (
-                f"Added {added_count} new {noun} across {', '.join(locations_run)}. "
+                f"Added {added_count} new across {', '.join(locations_run)}. "
                 f"Top: {top_job['title']} @ {top_job['company']} ({top_job['confidence_score']}%)"
             )
-        else:
-            notif_msg = f"Added {added_count} new {noun} across {', '.join(locations_run)}."
-        send_notification(title=notif_title, message=notif_msg, url=api_url)
+            send_notification(title=notif_title, message=notif_msg, url=api_url)
 
     print(
         f"Run complete: locations={locations_run}, scraped={scraped_count}, "

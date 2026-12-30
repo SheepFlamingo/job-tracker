@@ -9,19 +9,19 @@ import {
   useSensor,
   useSensors,
 } from '@dnd-kit/core';
-import { Clock, Search, ShieldAlert, X } from 'lucide-react';
+import { ArrowUpDown, Clock, DollarSign, Globe, Search, ShieldAlert, X } from 'lucide-react';
 import { ACTIVE_STATUSES, KANBAN_COLUMNS } from '../constants';
-import { isJobAging, sortColumnJobs } from '../utils/format';
+import { formatSourceBoard, isJobAging, sortColumnJobs } from '../utils/format';
 import JobCard, { JobCardContent } from './JobCard';
 
-function KanbanColumn({ column, jobs, onSelectJob, onIgnoreJob }) {
+function KanbanColumn({ column, jobs, sortBy = 'score', onSelectJob, onIgnoreJob }) {
   const { isOver, setNodeRef } = useDroppable({
     id: column.id,
   });
 
   const sortedJobs = useMemo(
-    () => sortColumnJobs(column.id, jobs),
-    [column.id, jobs]
+    () => sortColumnJobs(column.id, jobs, sortBy),
+    [column.id, jobs, sortBy]
   );
 
   const firstAgingIndex =
@@ -136,6 +136,9 @@ export default function KanbanBoard({
   const [searchQuery, setSearchQuery] = useState('');
   const [workModeFilter, setWorkModeFilter] = useState('All');
   const [clearanceOnly, setClearanceOnly] = useState(false);
+  const [hasSalaryOnly, setHasSalaryOnly] = useState(false);
+  const [boardFilter, setBoardFilter] = useState('All');
+  const [sortBy, setSortBy] = useState('score');
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -144,6 +147,20 @@ export default function KanbanBoard({
       },
     })
   );
+
+  const availableBoards = useMemo(() => {
+    const set = new Set();
+    for (const job of jobs) {
+      const normalized = String(job.source_board || '').trim().toLowerCase();
+      if (normalized) set.add(normalized);
+    }
+    if (boardFilter !== 'All' && !set.has(boardFilter)) {
+      set.add(boardFilter);
+    }
+    return Array.from(set).sort((a, b) =>
+      formatSourceBoard(a).localeCompare(formatSourceBoard(b))
+    );
+  }, [jobs, boardFilter]);
 
   const filteredJobs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -155,13 +172,20 @@ export default function KanbanBoard({
       if (clearanceOnly && !job.clearance_mentioned) {
         return false;
       }
+      if (hasSalaryOnly && !(job.extracted_salary && String(job.extracted_salary).trim())) {
+        return false;
+      }
+      if (boardFilter !== 'All') {
+        const board = String(job.source_board || '').trim().toLowerCase();
+        if (board !== boardFilter) return false;
+      }
       if (q) {
         const hay = `${job.title} ${job.company} ${job.location_name || ''} ${job.source_board || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [jobs, searchQuery, workModeFilter, clearanceOnly]);
+  }, [jobs, searchQuery, workModeFilter, clearanceOnly, hasSalaryOnly, boardFilter]);
 
   const jobsByColumn = useMemo(() => {
     const map = {};
@@ -198,7 +222,12 @@ export default function KanbanBoard({
   };
 
   const hasActiveFilters =
-    Boolean(searchQuery.trim()) || workModeFilter !== 'All' || clearanceOnly;
+    Boolean(searchQuery.trim()) ||
+    workModeFilter !== 'All' ||
+    clearanceOnly ||
+    hasSalaryOnly ||
+    boardFilter !== 'All' ||
+    sortBy !== 'score';
 
   return (
     <div className="flex flex-1 flex-col min-h-0">
@@ -259,6 +288,69 @@ export default function KanbanBoard({
             <span>Clearance Only</span>
           </button>
 
+          {/* Has Salary Toggle Pill */}
+          <button
+            type="button"
+            onClick={() => setHasSalaryOnly((prev) => !prev)}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+              hasSalaryOnly
+                ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-300'
+                : 'border-zinc-800 bg-zinc-900/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+            }`}
+          >
+            <DollarSign className="h-3.5 w-3.5" />
+            <span>Has Salary</span>
+          </button>
+
+          {/* Board Filter Select */}
+          <div className="relative inline-flex items-center">
+            <Globe className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-zinc-500" />
+            <select
+              aria-label="Filter by source board"
+              value={boardFilter}
+              onChange={(e) => setBoardFilter(e.target.value)}
+              className={`rounded-lg border pl-7 pr-6 py-1.5 text-[11px] font-medium transition-colors focus:border-sky-500/60 focus:outline-none focus:ring-1 focus:ring-sky-500/30 cursor-pointer ${
+                boardFilter !== 'All'
+                  ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                  : 'border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700'
+              }`}
+            >
+              <option value="All" className="bg-zinc-950 text-zinc-100">
+                All Boards
+              </option>
+              {availableBoards.map((board) => (
+                <option key={board} value={board} className="bg-zinc-950 text-zinc-100">
+                  {formatSourceBoard(board)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Sort Select */}
+          <div className="relative inline-flex items-center">
+            <ArrowUpDown className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-zinc-500" />
+            <select
+              aria-label="Sort cards"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value)}
+              className={`rounded-lg border pl-7 pr-6 py-1.5 text-[11px] font-medium transition-colors focus:border-sky-500/60 focus:outline-none focus:ring-1 focus:ring-sky-500/30 cursor-pointer ${
+                sortBy !== 'score'
+                  ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                  : 'border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700'
+              }`}
+            >
+              <option value="score" className="bg-zinc-950 text-zinc-100">
+                Sort: Score
+              </option>
+              <option value="posted" className="bg-zinc-950 text-zinc-100">
+                Sort: Newest Posted
+              </option>
+              <option value="activity" className="bg-zinc-950 text-zinc-100">
+                Sort: Recent Activity
+              </option>
+            </select>
+          </div>
+
           {hasActiveFilters && (
             <button
               type="button"
@@ -266,6 +358,9 @@ export default function KanbanBoard({
                 setSearchQuery('');
                 setWorkModeFilter('All');
                 setClearanceOnly(false);
+                setHasSalaryOnly(false);
+                setBoardFilter('All');
+                setSortBy('score');
               }}
               className="text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer px-1"
             >
@@ -308,6 +403,7 @@ export default function KanbanBoard({
                 key={column.id}
                 column={column}
                 jobs={jobsByColumn[column.id] || []}
+                sortBy={sortBy}
                 onSelectJob={onSelectJob}
                 onIgnoreJob={onIgnoreJob}
               />

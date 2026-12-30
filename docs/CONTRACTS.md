@@ -127,7 +127,23 @@ CREATE TABLE IF NOT EXISTS scrape_runs (
     filtered_count INTEGER NOT NULL DEFAULT 0,
     errors TEXT NOT NULL DEFAULT '[]'         -- JSON array of error/warning strings
 );
+
+CREATE TABLE IF NOT EXISTS job_status_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    changed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_status_events_job ON job_status_events (job_id, changed_at ASC);
+CREATE INDEX IF NOT EXISTS idx_job_status_events_to ON job_status_events (to_status, changed_at DESC);
 ```
+
+### Status Event History & Backfill (`job_status_events`)
+- Tracks every lifecycle transition so historical stage reach (e.g., `Applied → Interview → Rejected`) and response timelines remain intact.
+- `init_db()` runs an idempotent backfill for pre-existing `jobs` rows that have no rows in `job_status_events`: inserts `(job_id, NULL, 'Inbox', created_at)`, and if `status != 'Inbox'`, also inserts `(job_id, 'Inbox', status, last_activity_at)`.
+- `POST /api/jobs/batch`, `PATCH /api/jobs/{id}` (when `status` changes), and `archive_stale_inbox_jobs()` all append events.
 
 ### Rolling Daily Backups
 - Stored at `<DATA_DIR>/backups/jobs_YYYY-MM-DD.db` (UTC date).
@@ -199,11 +215,15 @@ All frontend requests MUST use relative paths (`/api/...`).
     "lookback_hours": 48,
     "global_scoring_notes": "",
     "clearance_status": "None",
+    "company_watchlists": [],
+    "notification_threshold": null,
     "updated_at": "2026-12-26T04:00:00Z"
   }
   ```
+- **`company_watchlists`** (`list[str]`, default `[]`): Optional ATS watchlists using `greenhouse:<slug>`, `lever:<slug>`, `ashby:<slug>`, or full board URLs (e.g., `https://boards.greenhouse.io/stripe`).
+- **`notification_threshold`** (`int | null`, default `null`): Optional separate minimum score (`50..100`) for host desktop notifications. When `null`, notifications use `confidence_threshold`.
 - **`GET /api/config`** → `200 OK`: `Config` (merges backward-compatible defaults and ignores any obsolete keys when reading older SQLite rows).
-- **`PUT /api/config`** → Request body with same fields (excluding `updated_at`, validated: `50 <= confidence_threshold <= 95`, `lookback_hours >= 1`, `clearance_status` in `ClearanceStatus`). Returns `200 OK`: updated `Config`.
+- **`PUT /api/config`** → Request body with same fields (excluding `updated_at`, validated: `50 <= confidence_threshold <= 95`, `lookback_hours >= 1`, `clearance_status` in `ClearanceStatus`, `notification_threshold` is `null` or `50 <= notification_threshold <= 100`). Returns `200 OK`: updated `Config`.
 
 ### 5.4 Resume
 - **Resume JSON shape:**
@@ -365,9 +385,97 @@ All frontend requests MUST use relative paths (`/api/...`).
     }
     ```
 
+### 5.7 Analytics
+- **`GET /api/analytics`** *(registered BEFORE `/{full_path:path}`)*
+  - Query params:
+    - `location_id` (optional `int`)
+    - `days` (optional `int`, `1 <= days <= 3650`, e.g., `30` or `90`; omitted/`null` for all time)
+  - Runs lazy 14-day auto-archive first.
+  - Filters `jobs` by `location_id` (if given) and `created_at >= cutoff_iso` (if `days` given).
+  - Filters `scrape_runs` by `ran_at >= cutoff_iso` (if `days` given; when `location_id` is given, sums `scraped_count` only from runs whose `locations_run` contains that location's name).
+  - Filters `filtered_fingerprints` by `created_at >= cutoff_iso` (if `days` given) and `fingerprint LIKE '%::' || location_id` (if `location_id` given).
+  - **Stage reach (from current `status` + `job_status_events`):**
+    - `Applied` reached: current `status IN ('Applied','Waiting','Interview','Offer','Rejected')` OR event `to_status IN ('Applied','Waiting','Interview','Offer')`.
+    - `Interview` reached: current `status IN ('Interview','Offer')` OR event `to_status IN ('Interview','Offer')`.
+    - `Offer` reached: current `status = 'Offer'` OR event `to_status = 'Offer'`.
+    - *(A job that reached `Interview` and later moved to `Rejected` still counts toward `Applied` and `Interview`.)*
+  - **Rates:**
+    - `summary.apply_rate_pct` = `applied_reached / total_jobs` (`0.0` if `total_jobs == 0`)
+    - `summary.interview_rate_pct` = `interview_reached / applied_reached` (`0.0` if `applied_reached == 0`)
+    - `summary.offer_rate_pct` = `offer_reached / applied_reached` (`0.0` if `applied_reached == 0`)
+    - `funnel[].conversion_pct` is step-over-step: `Added` = `100.0` (or `0.0` if `total_jobs == 0`), `Applied / Added`, `Interview / Applied`, `Offer / Interview` (rounded to 1 decimal, `0.0` when denominator is `0`).
+  - **Response timelines (days, rounded to 1 decimal, `null` when sample is empty):**
+    - `inbox_to_applied`: first `to_status='Applied'` event timestamp minus `jobs.created_at` (non-negative).
+    - `applied_to_response`: first event after first `'Applied'` where `to_status IN ('Waiting','Interview','Offer','Rejected')` minus first `'Applied'` timestamp.
+    - `applied_to_interview`: first event with `to_status='Interview'` at or after `'Applied'` minus first `'Applied'` timestamp.
+  - **Ordered response shape (`AnalyticsOut`):**
+    ```json
+    {
+      "scope": {"location_id": null, "days": null},
+      "summary": {
+        "total_scraped": 120,
+        "total_jobs": 25,
+        "inbox_count": 10,
+        "applied_count": 12,
+        "waiting_count": 3,
+        "interview_count": 4,
+        "offer_count": 1,
+        "rejected_count": 4,
+        "ignored_count": 2,
+        "archived_count": 1,
+        "apply_rate_pct": 48.0,
+        "interview_rate_pct": 33.3,
+        "offer_rate_pct": 8.3
+      },
+      "funnel": [
+        {"stage": "Added", "count": 25, "conversion_pct": 100.0},
+        {"stage": "Applied", "count": 12, "conversion_pct": 48.0},
+        {"stage": "Interview", "count": 4, "conversion_pct": 33.3},
+        {"stage": "Offer", "count": 1, "conversion_pct": 25.0}
+      ],
+      "response_timelines": {
+        "inbox_to_applied_avg_days": 1.4,
+        "inbox_to_applied_median_days": 1.0,
+        "applied_to_response_avg_days": 5.2,
+        "applied_to_response_median_days": 4.0,
+        "applied_to_interview_avg_days": 6.5,
+        "applied_to_interview_median_days": 6.0,
+        "response_sample_size": 8,
+        "interview_sample_size": 4
+      },
+      "by_source_board": [
+        {"source_board": "indeed", "total": 12, "applied": 6, "interviews": 2, "offers": 1, "avg_score": 86.5}
+      ],
+      "by_score_band": [
+        {"band": "90-100", "total": 6, "applied": 5, "interviews": 3, "interview_rate_pct": 60.0},
+        {"band": "80-89", "total": 15, "applied": 7, "interviews": 1, "interview_rate_pct": 14.3},
+        {"band": "70-79", "total": 4, "applied": 0, "interviews": 0, "interview_rate_pct": 0.0},
+        {"band": "<70", "total": 0, "applied": 0, "interviews": 0, "interview_rate_pct": 0.0}
+      ],
+      "filter_reasons": [
+        {"reason": "blocked_title", "count": 18}
+      ],
+      "weekly_activity": [
+        {"week_start": "2026-12-21", "added": 8, "applied": 4, "interviews": 2}
+      ]
+    }
+    ```
+    - `by_source_board` sorted by `total DESC, avg_score DESC`.
+    - `by_score_band` always returns all 4 ordered bands (`90-100`, `80-89`, `70-79`, `<70`).
+    - `filter_reasons` sorted by `count DESC`.
+    - `weekly_activity` returns the last 8 UTC Monday-start weeks (`YYYY-MM-DD`), counting jobs added, unique jobs reaching `'Applied'`, and unique jobs reaching `'Interview'` per week.
+
 ---
 
 ## 6. Worker Scoring Contract (`worker/`)
+
+### Additional Free Job Board Scrapers (v1.1)
+- **`worker/ats_scraper.py` (Greenhouse, Lever, Ashby):** Queries official free public JSON APIs (no API keys, no headless browsers, 10s HTTP timeout, per-run response cache) for entries in `config.company_watchlists` (`greenhouse:<slug>`, `lever:<slug>`, `ashby:<slug>`, or pasted board URLs). Pre-filters locally by `target_roles` and broad location compatibility before recency/dedup/Stage 1/Stage 2. Fails gracefully returning `(jobs, warnings)`.
+- **`worker/usajobs_scraper.py` (USAJOBS Federal API):** Opt-in free official API (`https://data.usajobs.gov/api/search`). Runs ONLY when both `USAJOBS_API_KEY` and `USAJOBS_EMAIL` are configured (non-empty, non-placeholder); otherwise returns `([], [])` silently with zero warnings.
+- **Desktop Notifications (`notification_threshold`, `--notify-threshold`, `--test-notify`):**
+  - Effective threshold resolves as: `--notify-threshold` CLI flag → `config.notification_threshold` → `config.confidence_threshold` (default `80`).
+  - Fires a native OS toast ONLY when `added_count >= 1` AND at least one added job has `confidence_score >= effective_threshold`.
+  - `--test-notify` sends a test notification immediately and exits `0` without calling the backend or scrapers.
 
 ### Stage 1 — Local Filter ($0)
 1. **Recency Lookback (`stale_posting`, non-persisted):** Every posting with a parseable `posted_at` timestamp (including relative ages parsed from Built In cards such as `"20 Days Ago"`, `"6 Hours Ago"`, `"Yesterday"`) MUST fall within the effective `--hours` window (default `config.lookback_hours`). Older listings are dropped before Stage 2 scoring and counted toward run `filtered_count`, but are **not** permanently written to `filtered_fingerprints` so wider future `--hours` runs can still consider them.

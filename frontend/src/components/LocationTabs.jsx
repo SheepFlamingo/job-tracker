@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   Archive,
+  BarChart3,
   Globe,
   Layers,
   MapPin,
@@ -161,8 +162,21 @@ export default function LocationTabs({
           </button>
         </div>
 
-        {/* Utility Views: Archive & Ignored, Settings & Resume */}
+        {/* Utility Views: Analytics, Archive & Ignored, Settings & Resume */}
         <div className="flex items-center gap-1 py-2 pl-3 border-l border-zinc-800/80 shrink-0">
+          <button
+            type="button"
+            onClick={() => onSelectTab('analytics')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all cursor-pointer ${
+              activeTab === 'analytics'
+                ? 'bg-zinc-800/95 text-zinc-100 shadow-sm ring-1 ring-zinc-700'
+                : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+            }`}
+          >
+            <BarChart3 className="h-3.5 w-3.5 text-sky-400/90" />
+            <span>Analytics</span>
+          </button>
+
           <button
             type="button"
             onClick={() => onSelectTab('archive')}

@@ -99,6 +99,8 @@ class ConfigUpdate(BaseModel):
     lookback_hours: int = Field(..., ge=1)
     global_scoring_notes: str = ""
     clearance_status: ClearanceStatus = "None"
+    company_watchlists: list[str] = Field(default_factory=list)
+    notification_threshold: Optional[int] = Field(default=None, ge=50, le=100)
 
 
 class ConfigOut(ConfigUpdate):
@@ -229,3 +231,81 @@ class ScrapeStatusOut(BaseModel):
     last_line: str = ""
     logs: list[str] = Field(default_factory=list)
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class AnalyticsScope(BaseModel):
+    location_id: Optional[int] = None
+    days: Optional[int] = None
+
+
+class AnalyticsSummary(BaseModel):
+    total_scraped: int
+    total_jobs: int
+    inbox_count: int
+    applied_count: int
+    waiting_count: int
+    interview_count: int
+    offer_count: int
+    rejected_count: int
+    ignored_count: int
+    archived_count: int
+    apply_rate_pct: float
+    interview_rate_pct: float
+    offer_rate_pct: float
+
+
+class FunnelStage(BaseModel):
+    stage: str
+    count: int
+    conversion_pct: float
+
+
+class ResponseTimelines(BaseModel):
+    inbox_to_applied_avg_days: Optional[float] = None
+    inbox_to_applied_median_days: Optional[float] = None
+    applied_to_response_avg_days: Optional[float] = None
+    applied_to_response_median_days: Optional[float] = None
+    applied_to_interview_avg_days: Optional[float] = None
+    applied_to_interview_median_days: Optional[float] = None
+    response_sample_size: int = 0
+    interview_sample_size: int = 0
+
+
+class SourceBoardMetric(BaseModel):
+    source_board: str
+    total: int
+    applied: int
+    interviews: int
+    offers: int
+    avg_score: float
+
+
+class ScoreBandMetric(BaseModel):
+    band: str
+    total: int
+    applied: int
+    interviews: int
+    interview_rate_pct: float
+
+
+class FilterReasonMetric(BaseModel):
+    reason: str
+    count: int
+
+
+class WeeklyActivityPoint(BaseModel):
+    week_start: str
+    added: int
+    applied: int
+    interviews: int
+
+
+class AnalyticsOut(BaseModel):
+    scope: AnalyticsScope
+    summary: AnalyticsSummary
+    funnel: list[FunnelStage]
+    response_timelines: ResponseTimelines
+    by_source_board: list[SourceBoardMetric]
+    by_score_band: list[ScoreBandMetric]
+    filter_reasons: list[FilterReasonMetric]
+    weekly_activity: list[WeeklyActivityPoint]

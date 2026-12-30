@@ -27,6 +27,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "lookback_hours": 48,
     "global_scoring_notes": "",
     "clearance_status": "None",
+    "company_watchlists": [],
+    "notification_threshold": None,
 }
 
 DEFAULT_RESUME_FILENAME = "resume_template.md"

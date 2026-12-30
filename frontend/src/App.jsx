@@ -7,6 +7,7 @@ import LocationTabs from './components/LocationTabs';
 import KanbanBoard from './components/KanbanBoard';
 import JobDrawer from './components/JobDrawer';
 import ArchiveView from './components/ArchiveView';
+import AnalyticsView from './components/AnalyticsView';
 import SettingsView from './components/SettingsView';
 import AddLocationModal from './components/AddLocationModal';
 
@@ -16,7 +17,7 @@ export default function App() {
   const [locations, setLocations] = useState([]);
   const [runs, setRuns] = useState([]);
   const [jobs, setJobs] = useState([]);
-  const [activeTab, setActiveTab] = useState('all'); // 'all' | locationId(number) | 'archive' | 'settings'
+  const [activeTab, setActiveTab] = useState('all'); // 'all' | locationId(number) | 'analytics' | 'archive' | 'settings'
 
   const [config, setConfig] = useState(null);
   const [resume, setResume] = useState(null);
@@ -35,6 +36,7 @@ export default function App() {
   const [locationModalOpen, setLocationModalOpen] = useState(false);
   const [editingLocation, setEditingLocation] = useState(null);
 
+  const [analyticsRefreshKey, setAnalyticsRefreshKey] = useState(0);
   const [archiveRefreshKey, setArchiveRefreshKey] = useState(0);
   const [archivedCount, setArchivedCount] = useState(null);
 
@@ -75,7 +77,7 @@ export default function App() {
   }, []);
 
   const fetchBoardJobs = useCallback(async (tab) => {
-    if (tab === 'archive' || tab === 'settings') return;
+    if (tab === 'analytics' || tab === 'archive' || tab === 'settings') return;
     setJobsLoading(true);
     try {
       const params =
@@ -93,6 +95,7 @@ export default function App() {
     async (status) => {
       try {
         await fetchLocationsAndRuns();
+        setAnalyticsRefreshKey((k) => k + 1);
         const currentTab = activeTabRef.current;
         if (currentTab === 'all' || typeof currentTab === 'number') {
           await fetchBoardJobs(currentTab);
@@ -270,6 +273,7 @@ export default function App() {
     setIsRefreshing(true);
     try {
       await fetchLocationsAndRuns();
+      setAnalyticsRefreshKey((k) => k + 1);
       if (activeTab === 'all' || typeof activeTab === 'number') {
         await fetchBoardJobs(activeTab);
       } else if (activeTab === 'archive') {
@@ -384,6 +388,7 @@ export default function App() {
       if (selectedJob?.location_id === locId) {
         setSelectedJob(null);
       }
+      setAnalyticsRefreshKey((k) => k + 1);
       showToast('ok', `Deleted location "${target?.name || locId}"`);
     } catch (err) {
       showToast('err', err?.message || 'Failed to delete location.');
@@ -444,6 +449,7 @@ export default function App() {
         );
       }
       setSelectedJob((curr) => (curr?.id === updated.id ? updated : curr));
+      setAnalyticsRefreshKey((k) => k + 1);
 
       if (
         nextStatus === 'Ignored' ||
@@ -557,7 +563,12 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 flex flex-col min-h-0">
-        {activeTab === 'archive' ? (
+        {activeTab === 'analytics' ? (
+          <AnalyticsView
+            locations={locations}
+            refreshKey={analyticsRefreshKey}
+          />
+        ) : activeTab === 'archive' ? (
           <ArchiveView
             refreshKey={archiveRefreshKey}
             onSelectJob={setSelectedJob}

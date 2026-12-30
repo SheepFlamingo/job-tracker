@@ -3,12 +3,14 @@
 from collections import deque
 from contextlib import asynccontextmanager
 import csv
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import statistics
 import subprocess
 import sys
 import threading
@@ -25,14 +27,20 @@ from .db import (
     get_resumes_dir,
     init_db,
     open_connection,
+    parse_iso_utc,
     utc_now_iso,
 )
 from .models import (
+    AnalyticsOut,
+    AnalyticsScope,
+    AnalyticsSummary,
     ConfigOut,
     ConfigUpdate,
+    FilterReasonMetric,
     FilteredJobsRequest,
     FilteredJobsResponse,
     FingerprintsResponse,
+    FunnelStage,
     HealthResponse,
     JobBatchRequest,
     JobBatchResponse,
@@ -42,12 +50,16 @@ from .models import (
     LocationDeleteResponse,
     LocationOut,
     LocationUpdate,
+    ResponseTimelines,
     ResumeOut,
     ResumeUpdate,
+    ScoreBandMetric,
     ScrapeRunCreate,
     ScrapeRunOut,
     ScrapeStartRequest,
     ScrapeStatusOut,
+    SourceBoardMetric,
+    WeeklyActivityPoint,
 )
 from .seed import DEFAULT_CONFIG, DEFAULT_RESUME_CONTENT, DEFAULT_RESUME_FILENAME, seed_if_empty
 
@@ -863,7 +875,15 @@ def create_jobs_batch(payload: JobBatchRequest) -> JobBatchResponse:
                     now,
                 ),
             )
-            added_ids.append(int(cursor.lastrowid))
+            new_job_id = int(cursor.lastrowid)
+            conn.execute(
+                """
+                INSERT INTO job_status_events (job_id, from_status, to_status, changed_at)
+                VALUES (?, NULL, 'Inbox', ?)
+                """,
+                (new_job_id, now),
+            )
+            added_ids.append(new_job_id)
             known_fingerprints.add(item.fingerprint)
 
     return JobBatchResponse(
@@ -980,7 +1000,7 @@ def update_job(job_id: int, payload: JobUpdate) -> JobOut:
 
     with open_connection() as conn:
         existing = conn.execute(
-            "SELECT id, fingerprint, url FROM jobs WHERE id = ?",
+            "SELECT id, fingerprint, url, status FROM jobs WHERE id = ?",
             (job_id,),
         ).fetchone()
         if existing is None:
@@ -1006,6 +1026,15 @@ def update_job(job_id: int, payload: JobUpdate) -> JobOut:
             f"UPDATE jobs SET {', '.join(updates)} WHERE id = ?",
             params,
         )
+
+        if "status" in fields and payload.status is not None and payload.status != existing["status"]:
+            conn.execute(
+                """
+                INSERT INTO job_status_events (job_id, from_status, to_status, changed_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (job_id, existing["status"], payload.status, now),
+            )
 
         if "status" in fields:
             if payload.status == "Ignored":
@@ -1097,6 +1126,378 @@ def start_scrape(
 @app.get("/api/scrape/status", response_model=ScrapeStatusOut)
 def get_scrape_status() -> ScrapeStatusOut:
     return _scrape_manager.status()
+
+
+# ---------------------------------------------------------------------------
+# 5.7 Analytics (registered BEFORE SPA catch-all)
+# ---------------------------------------------------------------------------
+
+_APPLIED_CURRENT_STATUSES = frozenset({"Applied", "Waiting", "Interview", "Offer", "Rejected"})
+_APPLIED_EVENT_STATUSES = frozenset({"Applied", "Waiting", "Interview", "Offer"})
+_INTERVIEW_STATUSES = frozenset({"Interview", "Offer"})
+_RESPONSE_EVENT_STATUSES = frozenset({"Waiting", "Interview", "Offer", "Rejected"})
+_SCORE_BAND_ORDER: tuple[str, ...] = ("90-100", "80-89", "70-79", "<70")
+
+
+def _pct(numerator: int, denominator: int) -> float:
+    if denominator <= 0:
+        return 0.0
+    return round((numerator / denominator) * 100.0, 1)
+
+
+def _score_band(score: int) -> str:
+    if score >= 90:
+        return "90-100"
+    if score >= 80:
+        return "80-89"
+    if score >= 70:
+        return "70-79"
+    return "<70"
+
+
+def _monday_key(dt: datetime) -> str:
+    return (dt.date() - timedelta(days=dt.weekday())).strftime("%Y-%m-%d")
+
+
+def _avg_and_median(values: list[float]) -> tuple[Optional[float], Optional[float]]:
+    if not values:
+        return None, None
+    return round(statistics.mean(values), 1), round(statistics.median(values), 1)
+
+
+@app.get("/api/analytics", response_model=AnalyticsOut)
+def get_analytics(
+    location_id: Optional[int] = Query(default=None),
+    days: Optional[int] = Query(default=None, ge=1, le=3650),
+) -> AnalyticsOut:
+    now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+    cutoff_dt = (now_utc - timedelta(days=days)) if days is not None else None
+
+    with open_connection() as conn:
+        archive_stale_inbox_jobs(conn, now_utc=now_utc)
+
+        target_location_name: Optional[str] = None
+        if location_id is not None:
+            loc_row = conn.execute(
+                "SELECT name FROM locations WHERE id = ?",
+                (location_id,),
+            ).fetchone()
+            target_location_name = str(loc_row["name"]) if loc_row is not None else None
+
+        if location_id is not None:
+            raw_jobs = conn.execute(
+                """
+                SELECT id, status, source_board, confidence_score, created_at
+                FROM jobs
+                WHERE location_id = ?
+                """,
+                (location_id,),
+            ).fetchall()
+        else:
+            raw_jobs = conn.execute(
+                """
+                SELECT id, status, source_board, confidence_score, created_at
+                FROM jobs
+                """
+            ).fetchall()
+
+        filtered_jobs: list[tuple[sqlite3.Row, Optional[datetime]]] = []
+        for row in raw_jobs:
+            created_dt = parse_iso_utc(row["created_at"])
+            if cutoff_dt is not None and (created_dt is None or created_dt < cutoff_dt):
+                continue
+            filtered_jobs.append((row, created_dt))
+
+        events_by_job: dict[int, list[tuple[str, Optional[datetime]]]] = {}
+        job_ids = [int(row["id"]) for row, _ in filtered_jobs]
+        chunk_size = 500
+        for idx in range(0, len(job_ids), chunk_size):
+            chunk = job_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            ev_rows = conn.execute(
+                f"""
+                SELECT id, job_id, to_status, changed_at
+                FROM job_status_events
+                WHERE job_id IN ({placeholders})
+                ORDER BY changed_at ASC, id ASC
+                """,
+                chunk,
+            ).fetchall()
+            for ev in ev_rows:
+                jid = int(ev["job_id"])
+                events_by_job.setdefault(jid, []).append(
+                    (ev["to_status"], parse_iso_utc(ev["changed_at"]))
+                )
+
+        run_rows = conn.execute(
+            "SELECT ran_at, locations_run, scraped_count FROM scrape_runs"
+        ).fetchall()
+        total_scraped = 0
+        for run in run_rows:
+            if cutoff_dt is not None:
+                ran_dt = parse_iso_utc(run["ran_at"])
+                if ran_dt is None or ran_dt < cutoff_dt:
+                    continue
+            if location_id is not None:
+                if target_location_name is None:
+                    continue
+                if target_location_name not in _json_loads_list(run["locations_run"]):
+                    continue
+            total_scraped += int(run["scraped_count"])
+
+        if location_id is not None:
+            fp_rows = conn.execute(
+                "SELECT reason, created_at FROM filtered_fingerprints WHERE fingerprint LIKE ?",
+                (f"%::{location_id}",),
+            ).fetchall()
+        else:
+            fp_rows = conn.execute(
+                "SELECT reason, created_at FROM filtered_fingerprints"
+            ).fetchall()
+
+        reason_counts: dict[str, int] = {}
+        for fp in fp_rows:
+            if cutoff_dt is not None:
+                fp_dt = parse_iso_utc(fp["created_at"])
+                if fp_dt is None or fp_dt < cutoff_dt:
+                    continue
+            reason = str(fp["reason"])
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+
+    status_counts = {
+        "Inbox": 0,
+        "Applied": 0,
+        "Waiting": 0,
+        "Interview": 0,
+        "Offer": 0,
+        "Rejected": 0,
+        "Ignored": 0,
+        "Archived": 0,
+    }
+    applied_reached_total = 0
+    interview_reached_total = 0
+    offer_reached_total = 0
+
+    inbox_to_applied_deltas: list[float] = []
+    applied_to_response_deltas: list[float] = []
+    applied_to_interview_deltas: list[float] = []
+
+    board_stats: dict[str, dict[str, int]] = {}
+    band_stats: dict[str, dict[str, int]] = {
+        band: {"total": 0, "applied": 0, "interviews": 0}
+        for band in _SCORE_BAND_ORDER
+    }
+
+    current_monday = now_utc.date() - timedelta(days=now_utc.weekday())
+    week_order = [
+        (current_monday - timedelta(weeks=offset)).strftime("%Y-%m-%d")
+        for offset in range(7, -1, -1)
+    ]
+    weekly_buckets: dict[str, dict[str, int]] = {
+        wk: {"added": 0, "applied": 0, "interviews": 0}
+        for wk in week_order
+    }
+
+    for row, created_dt in filtered_jobs:
+        jid = int(row["id"])
+        status = str(row["status"])
+        score = int(row["confidence_score"])
+        board = (row["source_board"] or "").strip().lower()
+        job_events = events_by_job.get(jid, [])
+
+        if status in status_counts:
+            status_counts[status] += 1
+
+        applied_reached = status in _APPLIED_CURRENT_STATUSES or any(
+            to_status in _APPLIED_EVENT_STATUSES for to_status, _ in job_events
+        )
+        interview_reached = status in _INTERVIEW_STATUSES or any(
+            to_status in _INTERVIEW_STATUSES for to_status, _ in job_events
+        )
+        offer_reached = status == "Offer" or any(
+            to_status == "Offer" for to_status, _ in job_events
+        )
+
+        if applied_reached:
+            applied_reached_total += 1
+        if interview_reached:
+            interview_reached_total += 1
+        if offer_reached:
+            offer_reached_total += 1
+
+        first_applied_idx: Optional[int] = None
+        first_applied_dt: Optional[datetime] = None
+        for idx, (to_status, ev_dt) in enumerate(job_events):
+            if to_status == "Applied" and ev_dt is not None:
+                first_applied_idx = idx
+                first_applied_dt = ev_dt
+                break
+
+        if first_applied_idx is not None and first_applied_dt is not None:
+            if created_dt is not None:
+                delta_days = (first_applied_dt - created_dt).total_seconds() / 86400.0
+                if delta_days >= 0:
+                    inbox_to_applied_deltas.append(delta_days)
+
+            for to_status, ev_dt in job_events[first_applied_idx + 1 :]:
+                if to_status in _RESPONSE_EVENT_STATUSES and ev_dt is not None:
+                    delta_days = (ev_dt - first_applied_dt).total_seconds() / 86400.0
+                    if delta_days >= 0:
+                        applied_to_response_deltas.append(delta_days)
+                    break
+
+            for to_status, ev_dt in job_events[first_applied_idx:]:
+                if to_status == "Interview" and ev_dt is not None:
+                    delta_days = (ev_dt - first_applied_dt).total_seconds() / 86400.0
+                    if delta_days >= 0:
+                        applied_to_interview_deltas.append(delta_days)
+                    break
+
+        board_entry = board_stats.setdefault(
+            board,
+            {"total": 0, "applied": 0, "interviews": 0, "offers": 0, "score_sum": 0},
+        )
+        board_entry["total"] += 1
+        board_entry["score_sum"] += score
+        if applied_reached:
+            board_entry["applied"] += 1
+        if interview_reached:
+            board_entry["interviews"] += 1
+        if offer_reached:
+            board_entry["offers"] += 1
+
+        band_entry = band_stats[_score_band(score)]
+        band_entry["total"] += 1
+        if applied_reached:
+            band_entry["applied"] += 1
+        if interview_reached:
+            band_entry["interviews"] += 1
+
+        if created_dt is not None:
+            added_week = _monday_key(created_dt)
+            if added_week in weekly_buckets:
+                weekly_buckets[added_week]["added"] += 1
+
+        for to_status, ev_dt in job_events:
+            if to_status in _APPLIED_EVENT_STATUSES and ev_dt is not None:
+                applied_week = _monday_key(ev_dt)
+                if applied_week in weekly_buckets:
+                    weekly_buckets[applied_week]["applied"] += 1
+                break
+
+        for to_status, ev_dt in job_events:
+            if to_status in _INTERVIEW_STATUSES and ev_dt is not None:
+                interview_week = _monday_key(ev_dt)
+                if interview_week in weekly_buckets:
+                    weekly_buckets[interview_week]["interviews"] += 1
+                break
+
+    total_jobs = len(filtered_jobs)
+    summary = AnalyticsSummary(
+        total_scraped=total_scraped,
+        total_jobs=total_jobs,
+        inbox_count=status_counts["Inbox"],
+        applied_count=status_counts["Applied"],
+        waiting_count=status_counts["Waiting"],
+        interview_count=status_counts["Interview"],
+        offer_count=status_counts["Offer"],
+        rejected_count=status_counts["Rejected"],
+        ignored_count=status_counts["Ignored"],
+        archived_count=status_counts["Archived"],
+        apply_rate_pct=_pct(applied_reached_total, total_jobs),
+        interview_rate_pct=_pct(interview_reached_total, applied_reached_total),
+        offer_rate_pct=_pct(offer_reached_total, applied_reached_total),
+    )
+
+    funnel = [
+        FunnelStage(
+            stage="Added",
+            count=total_jobs,
+            conversion_pct=100.0 if total_jobs > 0 else 0.0,
+        ),
+        FunnelStage(
+            stage="Applied",
+            count=applied_reached_total,
+            conversion_pct=_pct(applied_reached_total, total_jobs),
+        ),
+        FunnelStage(
+            stage="Interview",
+            count=interview_reached_total,
+            conversion_pct=_pct(interview_reached_total, applied_reached_total),
+        ),
+        FunnelStage(
+            stage="Offer",
+            count=offer_reached_total,
+            conversion_pct=_pct(offer_reached_total, interview_reached_total),
+        ),
+    ]
+
+    i2a_avg, i2a_med = _avg_and_median(inbox_to_applied_deltas)
+    a2r_avg, a2r_med = _avg_and_median(applied_to_response_deltas)
+    a2i_avg, a2i_med = _avg_and_median(applied_to_interview_deltas)
+    response_timelines = ResponseTimelines(
+        inbox_to_applied_avg_days=i2a_avg,
+        inbox_to_applied_median_days=i2a_med,
+        applied_to_response_avg_days=a2r_avg,
+        applied_to_response_median_days=a2r_med,
+        applied_to_interview_avg_days=a2i_avg,
+        applied_to_interview_median_days=a2i_med,
+        response_sample_size=len(applied_to_response_deltas),
+        interview_sample_size=len(applied_to_interview_deltas),
+    )
+
+    by_source_board = [
+        SourceBoardMetric(
+            source_board=board,
+            total=stats["total"],
+            applied=stats["applied"],
+            interviews=stats["interviews"],
+            offers=stats["offers"],
+            avg_score=round(stats["score_sum"] / stats["total"], 1),
+        )
+        for board, stats in board_stats.items()
+    ]
+    by_source_board.sort(key=lambda item: (-item.total, -item.avg_score, item.source_board))
+
+    by_score_band = [
+        ScoreBandMetric(
+            band=band,
+            total=band_stats[band]["total"],
+            applied=band_stats[band]["applied"],
+            interviews=band_stats[band]["interviews"],
+            interview_rate_pct=_pct(
+                band_stats[band]["interviews"], band_stats[band]["applied"]
+            ),
+        )
+        for band in _SCORE_BAND_ORDER
+    ]
+
+    filter_reasons = [
+        FilterReasonMetric(reason=reason, count=count)
+        for reason, count in reason_counts.items()
+    ]
+    filter_reasons.sort(key=lambda item: (-item.count, item.reason))
+
+    weekly_activity = [
+        WeeklyActivityPoint(
+            week_start=wk,
+            added=weekly_buckets[wk]["added"],
+            applied=weekly_buckets[wk]["applied"],
+            interviews=weekly_buckets[wk]["interviews"],
+        )
+        for wk in week_order
+    ]
+
+    return AnalyticsOut(
+        scope=AnalyticsScope(location_id=location_id, days=days),
+        summary=summary,
+        funnel=funnel,
+        response_timelines=response_timelines,
+        by_source_board=by_source_board,
+        by_score_band=by_score_band,
+        filter_reasons=filter_reasons,
+        weekly_activity=weekly_activity,
+    )
 
 
 # ---------------------------------------------------------------------------

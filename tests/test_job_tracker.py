@@ -22,7 +22,16 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend import db  # noqa: E402
 from backend.main import _scrape_manager, app  # noqa: E402
 from backend.seed import DEFAULT_CONFIG, DEFAULT_RESUME_FILENAME  # noqa: E402
+from worker.ats_scraper import (  # noqa: E402
+    filter_ats_jobs_for_location,
+    parse_ashby_response,
+    parse_greenhouse_response,
+    parse_lever_response,
+    parse_watchlist_entry,
+    scrape_company_watchlists,
+)
 from worker.builtin_scraper import parse_relative_posted_at, scrape_builtin  # noqa: E402
+from worker.usajobs_scraper import parse_usajobs_response, scrape_usajobs  # noqa: E402
 from worker.scrape_and_score import (  # noqa: E402
     JobScoreResult,
     _rewrite_localhost_for_docker,
@@ -37,9 +46,11 @@ from worker.scrape_and_score import (  # noqa: E402
     parse_args,
     parse_max_yoe_from_range,
     resolve_llm_settings,
+    run_worker,
     score_job_with_fallback,
     score_job_with_ollama,
     score_job_with_openai_compat,
+    select_notifiable_jobs,
     stage1_filter,
 )
 
@@ -971,16 +982,17 @@ def test_public_release_packaging_and_hardware_guide_hygiene():
     assert "LOCAL_LLM_URL: ${LOCAL_LLM_URL:-}" in compose_text
     assert "LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-}" in compose_text
 
-    # 2. Clean repo documentation layout (docs/ folder + root entrypoints + LICENSE)
+    # 2. Clean repo documentation layout (docs/ folder + root entrypoints + LICENSE; internal PROGRESS.md gitignored)
     assert (PROJECT_ROOT / "README.md").is_file()
     assert (PROJECT_ROOT / "AGENTS.md").is_file()
     assert (PROJECT_ROOT / "LICENSE").is_file()
     assert (PROJECT_ROOT / "docs" / "CONTRACTS.md").is_file()
     assert (PROJECT_ROOT / "docs" / "MODELS.md").is_file()
-    assert (PROJECT_ROOT / "docs" / "PROGRESS.md").is_file()
     assert not (PROJECT_ROOT / "CONTRACTS.md").exists()
     assert not (PROJECT_ROOT / "MODELS.md").exists()
     assert not (PROJECT_ROOT / "PROGRESS.md").exists()
+    gitignore_text = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert "docs/PROGRESS.md" in gitignore_text
 
     # 3. docs/MODELS.md covers AMD Radeon RX 570 (both 4 GB & 8 GB VRAM) and valid Docker container names
     models_text = (PROJECT_ROOT / "docs" / "MODELS.md").read_text(encoding="utf-8")
@@ -1015,3 +1027,452 @@ def test_resume_upload_rejects_empty_text_pdf(client: TestClient, monkeypatch: p
     )
     assert resp.status_code == 400
     assert "selectable text" in resp.json()["detail"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 8. v1.1: Status Events, Analytics Funnel, Watchlists, ATS/USAJOBS & Alerts
+# ---------------------------------------------------------------------------
+
+
+def test_v11_config_watchlists_notification_threshold_and_legacy_merge(client: TestClient):
+    cfg = client.get("/api/config").json()
+    assert cfg["company_watchlists"] == []
+    assert cfg["notification_threshold"] is None
+
+    updated_payload = {
+        "target_roles": ["Operations Analyst"],
+        "experience_range": "0-3 years",
+        "blocked_titles": ["Intern"],
+        "blocked_cohorts": [],
+        "confidence_threshold": 80,
+        "lookback_hours": 48,
+        "global_scoring_notes": "",
+        "clearance_status": "None",
+        "company_watchlists": ["greenhouse:acme", "https://jobs.lever.co/northwind"],
+        "notification_threshold": 90,
+    }
+    put_resp = client.put("/api/config", json=updated_payload)
+    assert put_resp.status_code == 200
+    body = put_resp.json()
+    assert body["company_watchlists"] == ["greenhouse:acme", "https://jobs.lever.co/northwind"]
+    assert body["notification_threshold"] == 90
+
+    bad_resp = client.put("/api/config", json={**updated_payload, "notification_threshold": 49})
+    assert bad_resp.status_code == 422
+    bad_resp_hi = client.put("/api/config", json={**updated_payload, "notification_threshold": 101})
+    assert bad_resp_hi.status_code == 422
+
+    # Legacy DB row missing new v1.1 keys merges defaults cleanly
+    legacy = {k: v for k, v in updated_payload.items() if k not in {"company_watchlists", "notification_threshold"}}
+    with db.open_connection() as conn:
+        conn.execute("UPDATE config SET data = ? WHERE id = 1", (json.dumps(legacy),))
+    merged = client.get("/api/config").json()
+    assert merged["company_watchlists"] == []
+    assert merged["notification_threshold"] is None
+
+
+def test_v11_status_events_backfill_and_archive_logging(isolated_env: Path):
+    db.init_db()
+    now_dt = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+    created_old = "2026-12-01T12:00:00Z"
+    activity_old = "2026-12-05T12:00:00Z"
+
+    with db.open_connection() as conn:
+        conn.execute(
+            "INSERT INTO locations (name, search_terms, enabled, builtin_slug, location_notes, created_at) VALUES (?, ?, 1, NULL, '', ?)",
+            ("Remote (US)", '["Remote"]', created_old),
+        )
+        loc_id = int(conn.execute("SELECT id FROM locations LIMIT 1").fetchone()["id"])
+        # Pre-existing job with status='Interview' and stale Inbox job (no events yet)
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                fingerprint, url, title, company, location_id, work_mode, source_board,
+                status, confidence_score, clearance_mentioned, summary, strengths, gaps,
+                extracted_yoe, extracted_salary, description, user_notes, posted_at,
+                created_at, last_activity_at
+            )
+            VALUES
+                ('co::role1::1', 'https://example.com/1', 'Role 1', 'Co', ?, 'Remote', 'indeed', 'Interview', 92, 0, '', '[]', '[]', '', NULL, '', '', NULL, ?, ?),
+                ('co::role2::1', 'https://example.com/2', 'Role 2', 'Co', ?, 'Remote', 'greenhouse', 'Inbox', 84, 0, '', '[]', '[]', '', NULL, '', '', NULL, ?, ?)
+            """,
+            (loc_id, created_old, activity_old, loc_id, created_old, activity_old),
+        )
+
+    # Calling init_db twice must backfill idempotently without duplicating events
+    db.init_db()
+    db.init_db()
+
+    with db.open_connection() as conn:
+        ev1 = conn.execute(
+            "SELECT from_status, to_status, changed_at FROM job_status_events WHERE job_id = 1 ORDER BY id ASC"
+        ).fetchall()
+        assert [(r["from_status"], r["to_status"], r["changed_at"]) for r in ev1] == [
+            (None, "Inbox", created_old),
+            ("Inbox", "Interview", activity_old),
+        ]
+        ev2 = conn.execute(
+            "SELECT from_status, to_status FROM job_status_events WHERE job_id = 2 ORDER BY id ASC"
+        ).fetchall()
+        assert [(r["from_status"], r["to_status"]) for r in ev2] == [(None, "Inbox")]
+
+        archived = db.archive_stale_inbox_jobs(conn, now_utc=now_dt)
+        assert archived == 1
+        ev2_after = conn.execute(
+            "SELECT from_status, to_status, changed_at FROM job_status_events WHERE job_id = 2 ORDER BY id ASC"
+        ).fetchall()
+        assert [(r["from_status"], r["to_status"]) for r in ev2_after] == [
+            (None, "Inbox"),
+            ("Inbox", "Archived"),
+        ]
+        assert ev2_after[1]["changed_at"] == "2026-12-29T12:00:00Z"
+
+
+def test_v11_analytics_funnel_timelines_and_scoping(client: TestClient):
+    loc1_id = client.get("/api/locations").json()[0]["id"]
+    loc2_id = client.post(
+        "/api/locations",
+        json={"name": "Chicago", "search_terms": ["Chicago, IL"], "enabled": True},
+    ).json()["id"]
+
+    # Insert jobs via batch API so initial Inbox events are logged
+    batch_resp = client.post(
+        "/api/jobs/batch",
+        json={
+            "jobs": [
+                {
+                    "fingerprint": compute_fingerprint("Acme", "Analyst A", loc1_id),
+                    "url": "https://example.com/a",
+                    "title": "Analyst A",
+                    "company": "Acme",
+                    "location_id": loc1_id,
+                    "work_mode": "Remote",
+                    "source_board": "greenhouse",
+                    "confidence_score": 92,
+                },
+                {
+                    "fingerprint": compute_fingerprint("Beta", "Analyst B", loc1_id),
+                    "url": "https://example.com/b",
+                    "title": "Analyst B",
+                    "company": "Beta",
+                    "location_id": loc1_id,
+                    "work_mode": "Remote",
+                    "source_board": "indeed",
+                    "confidence_score": 84,
+                },
+                {
+                    "fingerprint": compute_fingerprint("Gamma", "Analyst C", loc2_id),
+                    "url": "https://example.com/c",
+                    "title": "Analyst C",
+                    "company": "Gamma",
+                    "location_id": loc2_id,
+                    "work_mode": "Hybrid",
+                    "source_board": "lever",
+                    "confidence_score": 76,
+                },
+            ]
+        },
+    )
+    job_a, job_b, job_c = batch_resp.json()["added_ids"]
+
+    # Job A: Inbox -> Applied -> Interview -> Rejected (MUST still count toward Applied & Interview!)
+    assert client.patch(f"/api/jobs/{job_a}", json={"status": "Applied"}).status_code == 200
+    assert client.patch(f"/api/jobs/{job_a}", json={"status": "Interview"}).status_code == 200
+    assert client.patch(f"/api/jobs/{job_a}", json={"status": "Rejected"}).status_code == 200
+
+    # Job B: Applied -> Waiting -> Offer
+    assert client.patch(f"/api/jobs/{job_b}", json={"status": "Applied"}).status_code == 200
+    assert client.patch(f"/api/jobs/{job_b}", json={"status": "Offer"}).status_code == 200
+
+    # Overwrite timestamps deterministically to test avg/median timelines
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    def _iso(days_ago: int) -> str:
+        return (now - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with db.open_connection() as conn:
+        conn.execute("UPDATE jobs SET created_at = ? WHERE id = ?", (_iso(10), job_a))
+        conn.execute("UPDATE jobs SET created_at = ? WHERE id = ?", (_iso(10), job_b))
+        conn.execute("UPDATE jobs SET created_at = ? WHERE id = ?", (_iso(60), job_c))
+        conn.execute("DELETE FROM job_status_events WHERE job_id IN (?, ?)", (job_a, job_b))
+        conn.executemany(
+            "INSERT INTO job_status_events (job_id, from_status, to_status, changed_at) VALUES (?, ?, ?, ?)",
+            [
+                (job_a, None, "Inbox", _iso(10)),
+                (job_a, "Inbox", "Applied", _iso(9)),      # inbox->applied = 1d
+                (job_a, "Applied", "Interview", _iso(5)),  # applied->resp = 4d, applied->interview = 4d
+                (job_a, "Interview", "Rejected", _iso(2)),
+                (job_b, None, "Inbox", _iso(10)),
+                (job_b, "Inbox", "Applied", _iso(7)),      # inbox->applied = 3d
+                (job_b, "Applied", "Offer", _iso(1)),      # applied->resp = 6d
+            ],
+        )
+
+    client.post(
+        "/api/jobs/filtered",
+        json={
+            "items": [
+                {"fingerprint": f"x::y::{loc1_id}", "url": "", "reason": "blocked_title"},
+                {"fingerprint": f"x::z::{loc1_id}", "url": "", "reason": "blocked_title"},
+                {"fingerprint": f"x::w::{loc2_id}", "url": "", "reason": "below_threshold"},
+            ]
+        },
+    )
+    client.post(
+        "/api/runs",
+        json={"locations_run": ["Remote (US)"], "scraped_count": 40, "added_count": 2, "filtered_count": 10},
+    )
+    client.post(
+        "/api/runs",
+        json={"locations_run": ["Chicago"], "scraped_count": 25, "added_count": 1, "filtered_count": 5},
+    )
+
+    all_analytics = client.get("/api/analytics").json()
+    assert all_analytics["summary"]["total_jobs"] == 3
+    assert all_analytics["summary"]["total_scraped"] == 65
+    assert all_analytics["summary"]["rejected_count"] == 1
+    assert all_analytics["summary"]["offer_count"] == 1
+    # Funnel stage reach keeps Interview even after Job A moved to Rejected
+    funnel_map = {s["stage"]: s for s in all_analytics["funnel"]}
+    assert funnel_map["Added"]["count"] == 3
+    assert funnel_map["Applied"]["count"] == 2
+    assert funnel_map["Interview"]["count"] == 2  # Job A (Interview->Rejected) + Job B (Offer)
+    assert funnel_map["Offer"]["count"] == 1
+    assert all_analytics["response_timelines"]["inbox_to_applied_avg_days"] == 2.0
+    assert all_analytics["response_timelines"]["inbox_to_applied_median_days"] == 2.0
+    assert all_analytics["response_timelines"]["applied_to_response_avg_days"] == 5.0
+    assert all_analytics["response_timelines"]["applied_to_response_median_days"] == 5.0
+    assert all_analytics["response_timelines"]["applied_to_interview_median_days"] == 4.0
+    assert [b["band"] for b in all_analytics["by_score_band"]] == ["90-100", "80-89", "70-79", "<70"]
+    assert len(all_analytics["weekly_activity"]) == 8
+    assert all_analytics["filter_reasons"][0] == {"reason": "blocked_title", "count": 2}
+
+    # Location + days scoping
+    scoped = client.get("/api/analytics", params={"location_id": loc1_id, "days": 30}).json()
+    assert scoped["summary"]["total_jobs"] == 2
+    assert scoped["summary"]["total_scraped"] == 40
+    assert scoped["filter_reasons"] == [{"reason": "blocked_title", "count": 2}]
+
+
+def test_v11_ats_watchlist_scraper_parsers_cache_and_errors():
+    assert parse_watchlist_entry("greenhouse:acme-corp") == ("greenhouse", "acme-corp")
+    assert parse_watchlist_entry("lever:northwind") == ("lever", "northwind")
+    assert parse_watchlist_entry("ashby:contoso") == ("ashby", "contoso")
+    assert parse_watchlist_entry("https://boards.greenhouse.io/acme-corp/jobs/123?gh_src=abc") == ("greenhouse", "acme-corp")
+    assert parse_watchlist_entry("https://job-boards.greenhouse.io/exampleco") == ("greenhouse", "exampleco")
+    assert parse_watchlist_entry("https://jobs.lever.co/northwind/abc-123") == ("lever", "northwind")
+    assert parse_watchlist_entry("https://jobs.ashbyhq.com/contoso/role") == ("ashby", "contoso")
+    assert parse_watchlist_entry("invalid-entry") is None
+
+    gh_jobs = parse_greenhouse_response(
+        {
+            "jobs": [
+                {
+                    "title": "Financial Analyst",
+                    "company_name": "Acme Corp",
+                    "absolute_url": "https://boards.greenhouse.io/acme/jobs/1",
+                    "location": {"name": "Chicago, IL"},
+                    "content": "&lt;p&gt;Build models. $90,000 - $110,000&lt;/p&gt;",
+                    "first_published": "2026-12-28T10:00:00-05:00",
+                }
+            ]
+        },
+        "acme",
+    )
+    assert len(gh_jobs) == 1
+    assert gh_jobs[0]["source_board"] == "greenhouse"
+    assert gh_jobs[0]["posted_at"] == "2026-12-28T15:00:00Z"
+    assert "Build models." in gh_jobs[0]["description"]
+    assert "$90,000 - $110,000" in (gh_jobs[0]["extracted_salary"] or "")
+
+    lever_jobs = parse_lever_response(
+        [
+            {
+                "text": "Operations Specialist",
+                "hostedUrl": "https://jobs.lever.co/northwind/1",
+                "categories": {"location": "Remote - US"},
+                "workplaceType": "remote",
+                "descriptionPlain": "Streamline logistics.",
+                "createdAt": 1798470000000,
+                "salaryRange": {"min": 80000, "max": 95000, "currency": "USD", "interval": "per-year-salary"},
+            }
+        ],
+        "northwind",
+    )
+    assert len(lever_jobs) == 1
+    assert lever_jobs[0]["source_board"] == "lever"
+    assert lever_jobs[0]["work_mode"] == "Remote"
+    assert lever_jobs[0]["posted_at"] is not None
+
+    ashby_jobs = parse_ashby_response(
+        {
+            "jobs": [
+                {
+                    "title": "Product Analyst",
+                    "jobUrl": "https://jobs.ashbyhq.com/contoso/1",
+                    "location": "New York, NY",
+                    "isRemote": True,
+                    "descriptionHtml": "<p>Analyze funnels.</p>",
+                    "publishedAt": "2026-12-28T12:00:00Z",
+                    "compensation": {"compensationTierSummary": "$100K – $125K"},
+                }
+            ]
+        },
+        "contoso",
+    )
+    assert len(ashby_jobs) == 1
+    assert ashby_jobs[0]["source_board"] == "ashby"
+    assert ashby_jobs[0]["work_mode"] == "Remote"
+    assert ashby_jobs[0]["extracted_salary"] == "$100K – $125K"
+
+    # Broad location + role pre-filter
+    kept_chi = filter_ats_jobs_for_location(
+        gh_jobs + lever_jobs,
+        ["Financial Analyst"],
+        {"name": "Chicago", "search_terms": ["Chicago, IL"]},
+    )
+    assert [j["title"] for j in kept_chi] == ["Financial Analyst"]
+
+    # Cache fetches each watched board once across locations & handles HTTP 500 gracefully
+    calls: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: Any):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeSession:
+        def get(self, url, headers=None, timeout=10):
+            calls.append(url)
+            if "broken" in url:
+                return FakeResp(500, {})
+            return FakeResp(
+                200,
+                {
+                    "jobs": [
+                        {
+                            "title": "Financial Analyst",
+                            "absolute_url": "https://boards.greenhouse.io/acme/jobs/1",
+                            "location": {"name": "Chicago, IL"},
+                            "content": "FP&A — fully on-site role in downtown Chicago.",
+                        }
+                    ]
+                },
+            )
+
+    cache: dict = {}
+    session = FakeSession()
+    jobs1, warns1 = scrape_company_watchlists(
+        ["greenhouse:acme", "greenhouse:broken", "bad-entry"],
+        {"name": "Chicago", "search_terms": ["Chicago, IL"]},
+        ["Financial Analyst"],
+        cache=cache,
+        session=session,
+    )
+    jobs2, _ = scrape_company_watchlists(
+        ["greenhouse:acme"],
+        {"name": "Remote (US)", "search_terms": ["Remote"]},
+        ["Financial Analyst"],
+        cache=cache,
+        session=session,
+    )
+    assert len(jobs1) == 1
+    assert jobs2 == []
+    assert any("500" in w for w in warns1)
+    assert any("bad-entry" in w for w in warns1)
+    assert sum("acme" in u for u in calls) == 1
+
+
+def test_v11_usajobs_scraper_opt_in_parser_and_errors(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("USAJOBS_API_KEY", raising=False)
+    monkeypatch.delenv("USAJOBS_EMAIL", raising=False)
+    jobs, warns = scrape_usajobs({"name": "Remote (US)", "search_terms": ["Remote"]}, ["Analyst"])
+    assert jobs == []
+    assert warns == []
+
+    parsed = parse_usajobs_response(
+        {
+            "SearchResult": {
+                "SearchResultItems": [
+                    {
+                        "MatchedObjectDescriptor": {
+                            "PositionTitle": "Budget Analyst",
+                            "OrganizationName": "Department of Example",
+                            "PositionURI": "https://www.usajobs.gov/job/12345",
+                            "PositionLocationDisplay": "Anywhere in the U.S. (remote job)",
+                            "PublicationStartDate": "2026-12-28",
+                            "QualificationSummary": "Federal budget analysis.",
+                            "PositionRemuneration": [
+                                {"MinimumRange": "75000", "MaximumRange": "95000", "RateIntervalCode": "PA"}
+                            ],
+                            "UserArea": {
+                                "Details": {
+                                    "PositionRemoteIndicator": True,
+                                    "SecurityClearance": "Public Trust",
+                                    "MajorDuties": ["Manage forecasts."],
+                                }
+                            },
+                        }
+                    }
+                ]
+            }
+        }
+    )
+    assert len(parsed) == 1
+    assert parsed[0]["source_board"] == "usajobs"
+    assert parsed[0]["work_mode"] == "Remote"
+    assert parsed[0]["extracted_salary"] == "$75,000 - $95,000/yr"
+    assert parsed[0]["posted_at"] == "2026-12-28T00:00:00Z"
+    assert "Public Trust" in parsed[0]["description"]
+
+    class FailSession:
+        def get(self, url, headers=None, params=None, timeout=10):
+            raise TimeoutError("timed out")
+
+    _, fail_warns = scrape_usajobs(
+        {"name": "Remote (US)", "search_terms": ["Remote"]},
+        ["Budget Analyst"],
+        api_key="test-key",
+        email="tester@contoso.org",
+        session=FailSession(),
+    )
+    assert len(fail_warns) == 1
+    assert "timed out" in fail_warns[0]
+
+
+def test_v11_notification_thresholds_and_ci_workflow(monkeypatch: pytest.MonkeyPatch):
+    jobs_payload = [
+        {"title": "Good Match", "company": "A", "confidence_score": 82},
+        {"title": "Great Match", "company": "B", "confidence_score": 93},
+    ]
+    # Default (no custom notification_threshold) falls back to confidence_threshold
+    sel_default, thr_default = select_notifiable_jobs(jobs_payload, {"confidence_threshold": 80, "notification_threshold": None})
+    assert thr_default == 80
+    assert len(sel_default) == 2
+
+    # Custom config notification_threshold filters out 82% job while keeping 93%
+    sel_custom, thr_custom = select_notifiable_jobs(jobs_payload, {"confidence_threshold": 80, "notification_threshold": 90})
+    assert thr_custom == 90
+    assert [j["title"] for j in sel_custom] == ["Great Match"]
+
+    # CLI override wins over config
+    sel_cli, thr_cli = select_notifiable_jobs(jobs_payload, {"confidence_threshold": 80, "notification_threshold": 90}, cli_notify_threshold=95)
+    assert thr_cli == 95
+    assert sel_cli == []
+
+    # --test-notify triggers notification and exits 0 without backend calls
+    sent: list[tuple[str, str, str]] = []
+    monkeypatch.setattr("worker.scrape_and_score.send_notification", lambda title, message, url="": sent.append((title, message, url)) or True)
+    rc = run_worker(["--test-notify"])
+    assert rc == 0
+    assert len(sent) == 1
+
+    # GitHub Actions CI workflow exists and validates pytest, frontend build, and compose
+    ci_path = PROJECT_ROOT / ".github" / "workflows" / "ci.yml"
+    assert ci_path.is_file()
+    ci_text = ci_path.read_text(encoding="utf-8")
+    assert "pytest -v" in ci_text
+    assert "npm run build" in ci_text
+    assert "compose" in ci_text

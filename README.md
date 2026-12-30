@@ -58,7 +58,12 @@ The launcher creates `.env`, asks one question to match your hardware (GPU / CPU
    - Optionally tune **Blocked Titles** (including quick-add seniority chips or `"Level 3+"`), **Experience Range** (drives both Stage 1 YoE filtering when bounded and AI scoring), **Security Clearance**, **Confidence Threshold**, and **Global Scoring Notes**.
 3. Use **`+ Add Location`** in the top bar to add your target cities (plus optional regional Built In slugs and location scoring notes).
 4. Click **Run Scrape** in the top bar (choose `24h`, `48h`, `72h`, or `7d`) and watch live progress stream directly in the browser.
-5. Drag cards across columns (`Inbox / To Apply` → `Applied` → `Waiting` → `Interview` → `Offer` / `Rejected`), take notes in the detail drawer, or click **Export CSV** anytime.
+5. Drag cards across columns (`Inbox / To Apply` → `Applied` → `Waiting` → `Interview` → `Offer` / `Rejected`), filter by **Work Mode**, **Has Salary**, **Board**, or **Sort**, take notes in the detail drawer, check the **Analytics** tab for funnel conversion & response timelines, or click **Export CSV** anytime.
+
+### Optional Free ATS Watchlists & USAJOBS API
+- **Company Watchlists (Zero API Keys):** In **Settings & Resume → Company Watchlists (Optional)**, add entries like `greenhouse:stripe`, `lever:netflix`, `ashby:linear`, or paste full board URLs to pull roles directly from official public JSON APIs alongside JobSpy and Built In.
+- **USAJOBS Federal API (Opt-In):** Register for a free key at [developer.usajobs.gov](https://developer.usajobs.gov/) and set `USAJOBS_API_KEY` and `USAJOBS_EMAIL` in `.env`. When left blank, USAJOBS is skipped silently with zero warnings.
+- **Custom Desktop Alert Threshold:** Inside **Settings & Resume → Confidence Threshold**, optionally turn on **Desktop Alert Threshold** to notify only on high-score matches (e.g., `≥ 90`) while still ingesting `80+` matches into your Inbox. Test host alerts anytime with `python worker/scrape_and_score.py --test-notify`.
 
 ---
 
@@ -117,12 +122,12 @@ job-tracker/
 ├── .env.example            # Provider-agnostic environment configuration template
 ├── docs/
 │   ├── MODELS.md           # Hardware-to-model guide (CPU, AMD RX 570, NVIDIA, Mac, Cloud)
-│   ├── CONTRACTS.md        # SQLite schema, REST API contract & scoring rules
-│   └── PROGRESS.md         # v1 MVP build & audit checklist
+│   └── CONTRACTS.md        # SQLite schema, REST API contract & scoring rules
 ├── backend/                # FastAPI REST API, raw sqlite3 + rolling backups, neutral seed
 ├── frontend/               # Dark-mode React + Vite + Tailwind + @dnd-kit Kanban SPA
-├── worker/                 # JobSpy & Built In scrapers, Stage 1/2 scorer, OS notifications
+├── worker/                 # JobSpy, Built In, Greenhouse/Lever/Ashby & USAJOBS scrapers, Stage 1/2 scorer, OS notifications
 ├── tests/                  # Automated pytest suite
+├── .github/workflows/      # GitHub Actions CI (pytest, frontend build, Compose validation)
 └── .agent/skills/          # Reusable coding-agent workflow skills
 ```
 
@@ -144,10 +149,11 @@ cd frontend && npm run build
 
 ---
 
-## Roadmap & Future TODOs (v1.1+)
+## Roadmap & Completed Releases
 
-- [x] **In-UI Scrape Trigger** *(shipped in v1 MVP — single-flight `subprocess.Popen` trigger + live progress logs)*
-- [x] **CSV / JSON Export** *(shipped in v1 MVP — `GET /api/jobs/export` + top-bar Export CSV button)*
-- [ ] **Additional Free Job Boards:** Add niche scrapers (e.g., USAJOBS, Greenhouse/Lever company watchlists, ClearanceJobs) using `.agent/skills/add-job-board/SKILL.md`.
-- [ ] **Funnel Analytics Dashboard:** Conversion-rate charts and application response timelines.
-- [ ] **Custom Notification Thresholds:** Separate minimum score threshold for host desktop notifications vs. Kanban ingestion.
+- [x] **In-UI Scrape Trigger** *(v1 MVP — single-flight `subprocess.Popen` trigger + live progress logs)*
+- [x] **CSV / JSON Export** *(v1 MVP — `GET /api/jobs/export` + top-bar Export CSV button)*
+- [x] **Additional Free Job Boards** *(v1.1 — Greenhouse, Lever & Ashby public JSON watchlists + opt-in USAJOBS federal API; ClearanceJobs omitted due to anti-bot JS walls without headless browsers)*
+- [x] **Funnel Analytics Dashboard** *(v1.1 — `job_status_events` history, `GET /api/analytics`, React/Tailwind/inline-SVG **Analytics** tab with conversion funnel, response timelines, weekly chart, source-board ROI & score-band calibration)*
+- [x] **Custom Notification Thresholds** *(v1.1 — `notification_threshold` setting, `--notify-threshold`, and `--test-notify` CLI self-test)*
+- [x] **Kanban Quick Controls & CI** *(v1.1 — `Has Salary`, `Board` & `Sort` controls on Kanban board + GitHub Actions CI workflow)*

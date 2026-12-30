@@ -85,11 +85,22 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         errors TEXT NOT NULL DEFAULT '[]'
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS job_status_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        from_status TEXT,
+        to_status TEXT NOT NULL,
+        changed_at TEXT NOT NULL
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_jobs_location_status ON jobs (location_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_status_activity ON jobs (status, last_activity_at)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_score_created ON jobs (confidence_score DESC, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_filtered_reason ON filtered_fingerprints (reason)",
     "CREATE INDEX IF NOT EXISTS idx_scrape_runs_ran_at ON scrape_runs (ran_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_job_status_events_job ON job_status_events (job_id, changed_at ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_job_status_events_to ON job_status_events (to_status, changed_at DESC)",
 )
 
 
@@ -174,17 +185,51 @@ def open_connection(db_path: Optional[Path] = None) -> Iterator[sqlite3.Connecti
         conn.close()
 
 
+def _backfill_status_events(conn: sqlite3.Connection) -> None:
+    """Idempotently backfill job_status_events for pre-existing jobs with no event history."""
+    rows = conn.execute(
+        """
+        SELECT id, status, created_at, last_activity_at
+        FROM jobs
+        WHERE NOT EXISTS (
+            SELECT 1 FROM job_status_events e WHERE e.job_id = jobs.id
+        )
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    if not rows:
+        return
+
+    events: list[tuple[int, Optional[str], str, str]] = []
+    for row in rows:
+        job_id = int(row["id"])
+        status = row["status"]
+        events.append((job_id, None, "Inbox", row["created_at"]))
+        if status != "Inbox":
+            events.append((job_id, "Inbox", status, row["last_activity_at"]))
+
+    conn.executemany(
+        """
+        INSERT INTO job_status_events (job_id, from_status, to_status, changed_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        events,
+    )
+
+
 def init_db(conn: Optional[sqlite3.Connection] = None) -> None:
-    """Idempotently create all 6 tables and supporting indexes."""
+    """Idempotently create all 7 tables and supporting indexes, and backfill status events."""
     if conn is not None:
         for statement in _SCHEMA_STATEMENTS:
             conn.execute(statement)
+        _backfill_status_events(conn)
         conn.commit()
         return
 
     with open_connection() as managed_conn:
         for statement in _SCHEMA_STATEMENTS:
             managed_conn.execute(statement)
+        _backfill_status_events(managed_conn)
 
 
 def _prune_old_backups(backups_dir: Path, keep: int = BACKUP_RETENTION_COUNT) -> None:
@@ -274,6 +319,7 @@ def archive_stale_inbox_jobs(
     if not stale_ids:
         return 0
 
+    now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     chunk_size = 500
     for idx in range(0, len(stale_ids), chunk_size):
         chunk = stale_ids[idx : idx + chunk_size]
@@ -282,5 +328,12 @@ def archive_stale_inbox_jobs(
             f"UPDATE jobs SET status = 'Archived' WHERE id IN ({placeholders})",
             chunk,
         )
+    conn.executemany(
+        """
+        INSERT INTO job_status_events (job_id, from_status, to_status, changed_at)
+        VALUES (?, 'Inbox', 'Archived', ?)
+        """,
+        [(job_id, now_iso) for job_id in stale_ids],
+    )
     conn.commit()
     return len(stale_ids)

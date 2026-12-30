@@ -25,3 +25,7 @@ npm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# Internal agent progress tracking
+docs/PROGRESS.md
+PROGRESS.md

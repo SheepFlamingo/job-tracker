@@ -15,24 +15,48 @@ export function isJobAging(job) {
   return getDaysElapsed(job.last_activity_at) >= AGING_DAYS_THRESHOLD;
 }
 
-export function sortColumnJobs(columnId, jobs) {
+function parseTimestamp(value) {
+  if (!value) return 0;
+  const ts = Date.parse(value);
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
+export function sortColumnJobs(columnId, jobs, sortBy = 'score') {
   const list = [...jobs];
-  if (columnId === 'Inbox') {
-    return list.sort((a, b) => {
+  return list.sort((a, b) => {
+    if (columnId === 'Inbox') {
       const aAging = isJobAging(a) ? 1 : 0;
       const bAging = isJobAging(b) ? 1 : 0;
       if (aAging !== bAging) return aAging - bAging; // Fresh first, Aging at bottom
-      if (b.confidence_score !== a.confidence_score) {
-        return b.confidence_score - a.confidence_score;
-      }
-      return Date.parse(b.created_at || 0) - Date.parse(a.created_at || 0);
-    });
-  }
-  return list.sort((a, b) => {
-    if (b.confidence_score !== a.confidence_score) {
-      return b.confidence_score - a.confidence_score;
     }
-    return Date.parse(b.last_activity_at || b.created_at || 0) - Date.parse(a.last_activity_at || a.created_at || 0);
+
+    if (sortBy === 'posted') {
+      const postedA = parseTimestamp(a.posted_at) || parseTimestamp(a.created_at);
+      const postedB = parseTimestamp(b.posted_at) || parseTimestamp(b.created_at);
+      if (postedB !== postedA) return postedB - postedA;
+      const createdDiff = parseTimestamp(b.created_at) - parseTimestamp(a.created_at);
+      if (createdDiff !== 0) return createdDiff;
+      return (b.confidence_score ?? 0) - (a.confidence_score ?? 0);
+    }
+
+    if (sortBy === 'activity') {
+      const actA = parseTimestamp(a.last_activity_at || a.created_at);
+      const actB = parseTimestamp(b.last_activity_at || b.created_at);
+      if (actB !== actA) return actB - actA;
+      return (b.confidence_score ?? 0) - (a.confidence_score ?? 0);
+    }
+
+    // Default: 'score'
+    if (b.confidence_score !== a.confidence_score) {
+      return (b.confidence_score ?? 0) - (a.confidence_score ?? 0);
+    }
+    if (columnId === 'Inbox') {
+      return parseTimestamp(b.created_at) - parseTimestamp(a.created_at);
+    }
+    return (
+      parseTimestamp(b.last_activity_at || b.created_at) -
+      parseTimestamp(a.last_activity_at || a.created_at)
+    );
   });
 }
 
@@ -133,6 +157,10 @@ export function formatSourceBoard(board) {
     dice: 'Dice',
     wellfound: 'Wellfound',
     clearancejobs: 'ClearanceJobs',
+    greenhouse: 'Greenhouse',
+    lever: 'Lever',
+    ashby: 'Ashby',
+    usajobs: 'USAJOBS',
   };
   if (map[lower]) return map[lower];
   if (lower.includes('builtin')) return 'BuiltIn';

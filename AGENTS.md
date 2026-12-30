@@ -50,10 +50,9 @@ Do **not** violate these architectural guardrails:
 |---|---|
 | `docs/CONTRACTS.md` | Single source of truth for SQLite schema, REST API, enums, fingerprint formula, and scoring rules |
 | `docs/MODELS.md` | Hardware-to-model reference guide for choosing quantized local models vs. cloud APIs |
-| `docs/PROGRESS.md` | v1 MVP build milestones and handoff audit checklist |
 | `backend/` | FastAPI app (`main.py`), raw `sqlite3` & backups (`db.py`), Pydantic schemas (`models.py`), neutral first-boot seed (`seed.py`) |
 | `frontend/` | React + Vite + Tailwind CSS + `@dnd-kit/core` dark-mode Kanban SPA |
-| `worker/` | Scraping & two-stage scoring engine (`scrape_and_score.py`), Built In scraper (`builtin_scraper.py`), OS notifications (`notify.py`) |
+| `worker/` | Scraping & two-stage scoring engine (`scrape_and_score.py`), Built In (`builtin_scraper.py`), Greenhouse/Lever/Ashby (`ats_scraper.py`), USAJOBS (`usajobs_scraper.py`), OS notifications (`notify.py`) |
 | `tests/` | Automated `pytest` suite covering dedup, Stage 1/2 filters, export, scrape trigger, SQLite backups, 14-day archiving, and PII hygiene |
 | `.agent/skills/` | Focused reusable `SKILL.md` workflows for common changes |
 | `Dockerfile`, `docker-compose.yml`, `start.ps1`, `start.sh` | Single-container build, hardware profiles, and one-command launchers |
