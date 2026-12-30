@@ -23,7 +23,7 @@ Welcome to **JobTrack** (Local AI Job Aggregator & Kanban Tracker). Read this gu
 Do **not** violate these architectural guardrails:
 
 1. **No authentication / login** (single-user local tool).
-2. **Raw `sqlite3` only** — NO SQLAlchemy, NO ORM, NO Alembic. Schema initialization uses idempotent `CREATE TABLE IF NOT EXISTS` (and `PRAGMA table_info` + `ALTER TABLE` for additive column changes).
+2. **Raw `sqlite3` only** — NO SQLAlchemy, NO ORM, NO Alembic. Schema initialization uses idempotent `CREATE TABLE IF NOT EXISTS` (7 tables including `job_status_events` with idempotent backfill, plus `PRAGMA table_info` + `ALTER TABLE` for additive column changes).
 3. **SQLite bind-mount safety:** Every connection MUST run:
    - `PRAGMA busy_timeout=5000;`
    - `PRAGMA journal_mode=DELETE;` (never WAL on Docker bind mounts)
@@ -40,7 +40,7 @@ Do **not** violate these architectural guardrails:
     - `gemini`: current `google-genai` (`client.interactions.create(...)` + `response_format` JSON Schema, default `gemini-helium` + multi-model fallback; never deprecated `gemini-2.5-*`/`2.0-*`/`1.5-*` or legacy `google-generativeai`).
     - **Hard Gate 1 (True Work Location):** Reject relocation-bait postings (`location_mismatch`), comparing job work location only against target location + `location_notes`.
     - **Hard Gate 2 (Dynamic Clearance Compatibility):** Driven by `config.clearance_status` (`None` → `TS/SCI`); set `clearance_mentioned` from job posting only; reject strictly higher clearance requirements unless sponsorship/upgrade is explicitly stated.
-11. **Relative API URLs in Frontend:** All browser requests use `/api/...` (zero hardcoded `localhost` in `frontend/src/`).
+11. **Relative API URLs & zero-bloat Frontend:** All browser requests use `/api/...` (zero hardcoded `localhost` in `frontend/src/`). Analytics visualizations use React JSX + existing Tailwind CSS v4 + inline SVG (zero external chart libraries).
 
 ---
 
@@ -53,7 +53,8 @@ Do **not** violate these architectural guardrails:
 | `backend/` | FastAPI app (`main.py`), raw `sqlite3` & backups (`db.py`), Pydantic schemas (`models.py`), neutral first-boot seed (`seed.py`) |
 | `frontend/` | React + Vite + Tailwind CSS + `@dnd-kit/core` dark-mode Kanban SPA |
 | `worker/` | Scraping & two-stage scoring engine (`scrape_and_score.py`), Built In (`builtin_scraper.py`), Greenhouse/Lever/Ashby (`ats_scraper.py`), USAJOBS (`usajobs_scraper.py`), OS notifications (`notify.py`) |
-| `tests/` | Automated `pytest` suite covering dedup, Stage 1/2 filters, export, scrape trigger, SQLite backups, 14-day archiving, and PII hygiene |
+| `tests/` | Automated `pytest` suite covering dedup, Stage 1/2 filters, analytics & status events, ATS/USAJOBS scrapers, notification thresholds, export, scrape trigger, SQLite backups, 14-day archiving, and PII hygiene |
+| `.github/workflows/ci.yml` | GitHub Actions CI (`pytest`, frontend build + relative `/api` check, Compose profile validation) |
 | `.agent/skills/` | Focused reusable `SKILL.md` workflows for common changes |
 | `Dockerfile`, `docker-compose.yml`, `start.ps1`, `start.sh` | Single-container build, hardware profiles, and one-command launchers |
 

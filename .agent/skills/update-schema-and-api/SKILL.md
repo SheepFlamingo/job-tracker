@@ -11,7 +11,7 @@ Use this workflow whenever adding a database table/column, changing a JSON paylo
 - **No ORM or Alembic:** Keep raw Python `sqlite3` with idempotent DDL in `backend/db.py`.
 - **SQLite bind-mount safety:** Never change `PRAGMA journal_mode=DELETE;`, `PRAGMA busy_timeout=5000;`, or `PRAGMA foreign_keys=ON;`. Always use `open_connection()` so connections commit/rollback and close cleanly (required on Windows + Docker bind mounts).
 - **Preserve rolling backups:** Any schema change must remain compatible with SQLite's native `Connection.backup()` in `create_daily_backup()`.
-- **Route ordering in FastAPI:** Register static sub-routes (e.g., `/api/jobs/fingerprints`, `/api/jobs/batch`, `/api/jobs/filtered`) BEFORE parameterized routes like `/api/jobs/{job_id}`, and keep the SPA catch-all `/{full_path:path}` strictly LAST in `backend/main.py`.
+- **Route ordering in FastAPI:** Register static sub-routes (e.g., `/api/jobs/fingerprints`, `/api/jobs/batch`, `/api/jobs/filtered`, `/api/jobs/export`, `/api/analytics`) BEFORE parameterized routes like `/api/jobs/{job_id}`, and keep the SPA catch-all `/{full_path:path}` strictly LAST in `backend/main.py`.
 
 ## Step-by-Step Procedure
 

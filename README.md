@@ -1,11 +1,13 @@
 # JobTrack — Local AI Job Aggregator & Kanban Tracker
 
+[![CI](https://github.com/SheepFlamingo/job-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/SheepFlamingo/job-tracker/actions/workflows/ci.yml)
+
 A self-hosted, single-user, privacy-first job search & Kanban tracker built for **any industry or role** (finance, healthcare, operations, marketing, engineering, design, and more).
 
-- **One-command Docker launch:** FastAPI serves both `/api/*` and the dark-mode React Kanban board on `http://localhost:8000`, with an in-UI **Run Scrape** button and **Export CSV**—no terminal required after startup.
-- **Provider-agnostic AI Judge (\$0 local or cloud):** Score job descriptions against your resume using a **local Ollama model** (via Docker GPU/CPU profiles or native macOS Metal Ollama for \$0 token costs), **vLLM / LM Studio**, **OpenAI**, or **Google Gemini** (with multi-model fallback).
-- **Two-stage filtering:** Free local Stage 1 rules (recency lookback, blocked titles & optional `"Level 3+"` shorthand, optional blocked cohorts, and automatic YoE upper-bound derived from Experience Range) drop obvious non-matches before Stage 2 LLM scoring checks **True Work Location**, **Clearance Compatibility**, and resume fit.
-- **Own your data:** Bind-mounted SQLite (`./data/jobs.db`) with automatic rolling 7-day backups and 14-day lazy Inbox archiving.
+- **One-command Docker launch:** FastAPI serves both `/api/*` and the dark-mode React Kanban board + **Analytics** tab on `http://localhost:8000`, with an in-UI **Run Scrape** button and **Export CSV**—no terminal required after startup.
+- **Provider-agnostic AI Judge ($0 local or cloud):** Score job descriptions against your resume using a **local Ollama model** (via Docker GPU/CPU profiles or native macOS Metal / AMD Vulkan Ollama at zero token cost), **vLLM / LM Studio**, **OpenAI**, or **Google Gemini** (with multi-model fallback).
+- **Multi-board scraping & two-stage filtering:** Combines JobSpy, regional Built In boards, zero-key **Greenhouse / Lever / Ashby** company watchlists, and opt-in **USAJOBS** federal listings. Free local Stage 1 rules (recency lookback, blocked titles & optional `"Level 3+"` shorthand, optional blocked cohorts, and automatic YoE upper-bound derived from Experience Range) drop obvious non-matches before Stage 2 LLM scoring checks **True Work Location**, **Clearance Compatibility**, and resume fit.
+- **Own your data:** Bind-mounted SQLite (`./data/jobs.db`) with status-event history, automatic rolling 7-day backups, and 14-day lazy Inbox archiving.
 
 ---
 
@@ -24,7 +26,7 @@ A self-hosted, single-user, privacy-first job search & Kanban tracker built for 
 
 **macOS / Linux:**
 ```bash
-chmod +x start.sh && ./start.sh
+./start.sh        # (if downloaded as a ZIP: chmod +x start.sh)
 ```
 
 The launcher creates `.env`, asks one question to match your hardware (GPU / CPU / Mac Metal / Cloud API key), pulls the right model if using local Ollama, and starts the stack.
@@ -75,9 +77,9 @@ See **[docs/MODELS.md](./docs/MODELS.md)** for a complete hardware-to-model matr
 
 | `LLM_PROVIDER` | Required `.env` Variables | Notes |
 |---|---|---|
-| `ollama` *(default)* | `LOCAL_LLM_URL`, `LOCAL_LLM_MODEL` | \$0 tokens, private, auto-unloads VRAM after 5 min idle |
-| `openai` | `OPENAI_API_KEY` *(or `LOCAL_LLM_URL` + `LOCAL_LLM_MODEL` for vLLM / LM Studio)* | Works with OpenAI Cloud (`gpt-4o-mini`) or any OpenAI-compatible server |
-| `gemini` | `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODELS` | Uses `google-genai` Interactions API with automatic 503/429 model failover |
+| `ollama` *(default)* | None *(optional: `LOCAL_LLM_URL`, `LOCAL_LLM_MODEL`)* | Defaults to `http://localhost:11434` (auto-rewritten to `host.docker.internal:11434` inside Docker) and `qwen3:4b`; $0 tokens, private, auto-unloads VRAM after 5 min idle |
+| `openai` | `OPENAI_API_KEY` *(optional: `LOCAL_LLM_URL` + `LOCAL_LLM_MODEL`)* | OpenAI Cloud auto-defaults to `https://api.openai.com/v1` and `gpt-4o-mini`; set `LOCAL_LLM_URL` / `LOCAL_LLM_MODEL` / `LOCAL_LLM_API_KEY=local` for vLLM, LM Studio, or OpenRouter |
+| `gemini` | `GEMINI_API_KEY` *(optional: `GEMINI_MODEL`, `GEMINI_FALLBACK_MODELS`)* | Defaults to `gemini-helium` with built-in multi-model failover on 503/429 spikes via the `google-genai` Interactions API |
 
 ---
 
@@ -100,6 +102,9 @@ python -m venv .venv
 # Windows: .\.venv\Scripts\Activate.ps1   |   macOS/Linux: source .venv/bin/activate
 pip install -r worker/requirements.txt
 python worker/scrape_and_score.py --hours 48 --dry-run
+# Optional: alert only on 90+ matches, or verify desktop notifications
+python worker/scrape_and_score.py --hours 48 --notify-threshold 90
+python worker/scrape_and_score.py --test-notify
 ```
 
 > **Note on LinkedIn (`429`) & ZipRecruiter (`307`):** Default `JOBSPY_SITES=indeed,glassdoor` produces clean unproxied runs with full job descriptions. If you add `linkedin,zip_recruiter`, the worker automatically trips a per-site circuit breaker after the first rate-limit/block response—or configure `PROXIES` in `.env` for high-volume scraping.
@@ -136,7 +141,7 @@ job-tracker/
 ## Local Development & Testing
 
 ```bash
-# Run automated pytest suite (backend, Stage 1/2 filters, export, scrape trigger, PII hygiene)
+# Run automated pytest suite (backend, analytics, Stage 1/2 filters, ATS/USAJOBS scrapers, alert thresholds, export, scrape trigger, PII hygiene)
 pip install -r backend/requirements.txt -r worker/requirements.txt pytest httpx
 pytest -v
 
@@ -157,3 +162,5 @@ cd frontend && npm run build
 - [x] **Funnel Analytics Dashboard** *(v1.1 — `job_status_events` history, `GET /api/analytics`, React/Tailwind/inline-SVG **Analytics** tab with conversion funnel, response timelines, weekly chart, source-board ROI & score-band calibration)*
 - [x] **Custom Notification Thresholds** *(v1.1 — `notification_threshold` setting, `--notify-threshold`, and `--test-notify` CLI self-test)*
 - [x] **Kanban Quick Controls & CI** *(v1.1 — `Has Salary`, `Board` & `Sort` controls on Kanban board + GitHub Actions CI workflow)*
+
+Upcoming v1.2 enhancements are tracked in [Issue #1 (v1.2 Roadmap)](https://github.com/SheepFlamingo/job-tracker/issues/1).

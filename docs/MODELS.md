@@ -43,7 +43,7 @@ Running a **local LLM** keeps your daily job scoring completely free (**\$0/mont
    LOCAL_LLM_THINK=false
    MODEL_STORAGE_PATH=./models
    ```
-   *(Want weights stored on a secondary drive like `E:`? Set `MODEL_STORAGE_PATH=E:/local-llm-models/models` and ensure that drive is enabled in **Docker Desktop → Settings → Resources → File Sharing**.)*
+   *(Want weights stored on a secondary drive like `D:`? Set `MODEL_STORAGE_PATH=D:/job-tracker-models` and ensure that drive is enabled in **Docker Desktop → Settings → Resources → File Sharing**.)*
 
 2. Start with the profile matching your hardware—the bundled `ollama-pull-gpu` / `ollama-pull-cpu` helper downloads `LOCAL_LLM_MODEL` automatically on first launch:
    - **With NVIDIA GPU:**
@@ -112,8 +112,8 @@ Free-tier cloud keys have strict requests-per-minute limits that can throttle la
   ```env
   LLM_PROVIDER=openai
   OPENAI_API_KEY=sk-...
-  LOCAL_LLM_URL=https://api.openai.com/v1
-  LOCAL_LLM_MODEL=gpt-4o-mini
+  # LOCAL_LLM_URL=https://api.openai.com/v1   # optional (auto-defaulted when blank)
+  # LOCAL_LLM_MODEL=gpt-4o-mini               # optional (auto-defaulted when blank)
   ```
 - **Google Gemini (includes automatic fallback chain on 503/429 spikes):**
   ```env
@@ -140,7 +140,7 @@ Then set `LOCAL_LLM_MODEL=hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M` in `.env`. *(Public H
 
 ## 5. Switching Models & Quick Tuning Tips
 
-- **To switch models anytime:** Update `LOCAL_LLM_MODEL` in `.env` and re-run `docker compose --profile local-gpu up -d` (or `local-cpu`). The init container pulls the new model automatically.
+- **To switch models anytime:** Update `LOCAL_LLM_MODEL` in `.env` and re-run `docker compose --profile local-gpu up -d` (or `local-cpu`). The `ollama-pull-gpu` / `ollama-pull-cpu` container pulls the new model automatically.
 - **VRAM auto-unload:** Dockerized Ollama is configured with `OLLAMA_KEEP_ALIVE=5m`, `OLLAMA_FLASH_ATTENTION=1`, and `OLLAMA_KV_CACHE_TYPE=q8_0`, so GPU memory is automatically freed 5 minutes after each scrape finishes (won't interfere with gaming or creative apps).
 - **First job feels slow?** The very first job in a run loads the model from disk into VRAM/RAM (especially if `MODEL_STORAGE_PATH` is on an external or secondary Windows drive). Jobs 2+ run at full speed (2–5 seconds each on GPU).
 - **Running tight on memory?** Drop one row down in the matrix above or lower `LOCAL_LLM_CTX=8192` in `.env`.
