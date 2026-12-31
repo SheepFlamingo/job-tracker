@@ -26,7 +26,11 @@ COPY backend/ ./backend/
 COPY worker/ ./worker/
 COPY --from=frontend-builder /frontend/dist /app/static
 
-RUN mkdir -p /app/data/backups /app/data/resumes
+RUN mkdir -p /app/data/backups /app/data/resumes \
+    && useradd -u 1000 -m -s /usr/sbin/nologin appuser \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 EXPOSE 8000
 

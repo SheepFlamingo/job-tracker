@@ -24,6 +24,7 @@ import {
   formatSourceBoard,
   getScoreStyle,
   getWorkModeStyle,
+  isSafeHttpUrl,
 } from '../utils/format';
 
 export default function JobDrawer({
@@ -223,7 +224,7 @@ export default function JobDrawer({
               </select>
             </div>
 
-            {job.url && (
+            {isSafeHttpUrl(job.url) && (
               <a
                 href={job.url}
                 target="_blank"

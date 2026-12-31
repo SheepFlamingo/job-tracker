@@ -160,7 +160,7 @@ CREATE INDEX IF NOT EXISTS idx_job_status_events_to ON job_status_events (to_sta
 
 ## 5. REST API Contract (`/api/*`)
 
-All frontend requests MUST use relative paths (`/api/...`).
+All frontend requests MUST use relative paths (`/api/...`). Backend responses apply `GZipMiddleware(minimum_size=1000)` and `Cache-Control` headers (`public, max-age=31536000, immutable` on `/assets/*`, `no-cache` on HTML/root). A local HTTP guard enforces a `Host` allowlist (`localhost`, `127.0.0.1`, `[::1]`, `testserver`, plus optional `ALLOWED_HOSTS`) and rejects cross-site/cross-origin unsafe requests (`Origin` / `Sec-Fetch-Site`).
 
 ### 5.1 Health
 - **`GET /api/health`**
@@ -195,6 +195,7 @@ All frontend requests MUST use relative paths (`/api/...`).
     }
     ```
     (`enabled` default `true`, `builtin_slug` default `null`, `location_notes` default `""`).
+  - `builtin_slug` (when provided) must be a valid Built In domain (`builtin*.com`/`org`) with no backslashes, credentials, non-standard ports, query strings, or fragments.
   - `201 Created`: `Location` (`inbox_count: 0`).
   - `409 Conflict`: duplicate location name.
 - **`PATCH /api/locations/{id}`**
@@ -249,7 +250,7 @@ All frontend requests MUST use relative paths (`/api/...`).
   *(First-boot seed uses `"resume_template.md"` with a generic placeholder prompt; the frontend treats `filename === "resume_template.md"` or empty `target_roles` as first-run onboarding.)*
 - **`GET /api/resume`** → `200 OK`: `Resume`
 - **`PUT /api/resume`** → Request body `{"content": "...", "filename": "optional.md"}`. Returns `200 OK`: updated `Resume`.
-- **`POST /api/resume/upload`** → `multipart/form-data` with field `file` (`.pdf` or `.md` only; `400 Bad Request` otherwise). Persists uploaded file to `<DATA_DIR>/resumes/<filename>`, extracts text (via `pypdf` for `.pdf` or UTF-8 decode for `.md`), saves active resume row. Returns `200 OK`: updated `Resume`.
+- **`POST /api/resume/upload`** → `multipart/form-data` with field `file` (`.pdf` or `.md` only; `400 Bad Request` otherwise). Rejects filenames with control/NUL chars (`400`), enforces a 5 MiB chunked upload limit (`413 Payload Too Large`), max 50 PDF pages, and max 200,000 extracted text characters. Persists uploaded file to `<DATA_DIR>/resumes/<filename>`, prunes stale resume files in `<DATA_DIR>/resumes/`, extracts text (via `pypdf` for `.pdf` or UTF-8 decode for `.md`), and saves the active resume row. Returns `200 OK`: updated `Resume`.
 
 ### 5.5 Jobs
 - **Job JSON shape:**
@@ -327,6 +328,7 @@ All frontend requests MUST use relative paths (`/api/...`).
       ]
     }
     ```
+  - Each item's `url` must start with `http://` or `https://` (`422 Unprocessable Entity` otherwise).
   - Skips any item whose `fingerprint` already exists in `jobs` or `filtered_fingerprints`.
   - `200 OK`: `{"added_count": 1, "skipped_count": 0, "added_ids": [1]}`
 - **`POST /api/jobs/filtered`**
@@ -379,7 +381,7 @@ All frontend requests MUST use relative paths (`/api/...`).
 - **`GET /api/jobs/export`** *(registered BEFORE `/api/jobs/{job_id}`)*
   - Query params: `format` (`"csv"` | `"json"`, default `"csv"`), `location_id` (optional `int`), `include_archived` (optional `bool`, default `false`).
   - Runs lazy 14-day auto-archive first.
-  - `format=csv` → `200 OK`, `Content-Type: text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="jobs_export.csv"` with columns: `id, status, confidence_score, title, company, location_name, work_mode, source_board, extracted_salary, extracted_yoe, clearance_mentioned, posted_at, url, summary, strengths, gaps, user_notes, created_at, last_activity_at`.
+  - `format=csv` → `200 OK`, `Content-Type: text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="jobs_export.csv"` with columns: `id, status, confidence_score, title, company, location_name, work_mode, source_board, extracted_salary, extracted_yoe, clearance_mentioned, posted_at, url, summary, strengths, gaps, user_notes, created_at, last_activity_at`. Leading formula characters (`=`, `+`, `-`, `@`, `\t`, `\r`, or whitespace-prefixed formulas) are neutralized with a leading `'`.
   - `format=json` → `200 OK`, `Content-Type: application/json`, `Content-Disposition: attachment; filename="jobs_export.json"`.
 
 ### 5.6 Scrape Runs, In-UI Single-Flight Trigger & Webhooks
@@ -533,9 +535,10 @@ All frontend requests MUST use relative paths (`/api/...`).
 
 ## 6. Worker Scoring Contract (`worker/`)
 
-### Additional Free Job Board Scrapers & Notifications (v1.1–v1.2)
-- **`worker/ats_scraper.py` (Greenhouse, Lever, Ashby, SmartRecruiters):** Queries official free public JSON APIs (no API keys, no headless browsers, 10s HTTP timeout, per-run response cache) for entries in `config.company_watchlists` (`greenhouse:<slug>`, `lever:<slug>`, `ashby:<slug>`, `smartrecruiters:<slug>`, or pasted board URLs including `careers.smartrecruiters.com/<slug>` / `jobs.smartrecruiters.com/<slug>`). Pre-filters locally by `target_roles` and broad location compatibility before recency/dedup/Stage 1/Stage 2. For SmartRecruiters, fetches per-posting detail JSON (`jobAd.sections`) only for pre-filtered matches (capped at 25 per call, cached per run). Fails gracefully returning `(jobs, warnings)`.
-- **`worker/usajobs_scraper.py` (USAJOBS Federal API):** Opt-in free official API (`https://data.usajobs.gov/api/search`). Runs ONLY when both `USAJOBS_API_KEY` and `USAJOBS_EMAIL` are configured (non-empty, non-placeholder); otherwise returns `([], [])` silently with zero warnings.
+### Additional Free Job Board Scrapers & Notifications (v1.1–v1.3)
+- **`worker/_common.py` (Shared Scraper & SSRF Helpers):** Flat stdlib helpers (`collapse_ws`, `strip_html` with `html.unescape`, `normalize_iso_utc`, `extract_salary`, `format_salary_range`, `normalize_work_mode`, `is_http_url`, `build_role_specs`, `role_matches_title`) plus hardened SSRF controls (`is_disallowed_ip` unwrapping IPv4-mapped/6to4/Teredo and blocking `100.64.0.0/10`, `64:ff9b::/96`, and non-global IPs; `validate_public_http_url`; `make_pinned_http_session` with `trust_env=False` and IP pinning; `read_response_capped` with a 2 MiB cap).
+- **`worker/ats_scraper.py` (Greenhouse, Lever, Ashby, SmartRecruiters):** Queries official free public JSON APIs (no API keys, no headless browsers, 10s HTTP timeout, per-run response cache) for entries in `config.company_watchlists` (`greenhouse:<slug>`, `lever:<slug>`, `ashby:<slug>`, `smartrecruiters:<slug>`, or pasted board URLs including `careers.smartrecruiters.com/<slug>` / `jobs.smartrecruiters.com/<slug>`). Pre-filters locally by `target_roles` and broad location compatibility before recency/dedup/Stage 1/Stage 2. For SmartRecruiters, fetches per-posting detail JSON (`jobAd.sections`) only for pre-filtered matches with strict `https://api.smartrecruiters.com/v1/companies/` validation and `allow_redirects=False` (capped at 25 per call, cached per run). Fails gracefully returning `(jobs, warnings)`.
+- **`worker/usajobs_scraper.py` (USAJOBS Federal API):** Opt-in free official API (`https://data.usajobs.gov/api/search`) with `allow_redirects=False` so `Authorization-Key` is never forwarded. Runs ONLY when both `USAJOBS_API_KEY` and `USAJOBS_EMAIL` are configured (non-empty, non-placeholder); otherwise returns `([], [])` silently with zero warnings.
 - **`worker/remotive_scraper.py` (Remotive Public API):** Zero-key official JSON API (`https://remotive.com/api/remote-jobs`) for remote roles across industries (`source_board="remotive"`). Fetched once per run (cached), returns `[]` for non-remote locations, filters by `target_roles` and `candidate_required_location`, and fails gracefully returning `(jobs, warnings)`.
 - **Board Selection (`enabled_sources` & `--sources`):** `VALID_SOURCES = ("jobspy", "builtin", "watchlists", "usajobs", "remotive")`. CLI `--sources <csv>` overrides `config.enabled_sources` for that run.
 - **Desktop Notifications & Optional Webhooks (`notification_threshold`, `webhook_url`, `--notify-threshold`, `--test-notify`):**
@@ -543,13 +546,23 @@ All frontend requests MUST use relative paths (`/api/...`).
   - Fires a native OS toast and (when `config.webhook_url` is set) dispatches `send_webhook(...)` ONLY when `added_count >= 1` AND at least one added job has `confidence_score >= effective_threshold`.
   - Shared `worker/notify.py` interface:
     - `send_webhook(webhook_url: str, title: str, message: str, url: str = DEFAULT_APP_URL, jobs: Optional[list[dict[str, Any]]] = None, *, timeout: int = 10) -> tuple[bool, str, str]`
-    - Auto-detects `"discord"`, `"slack"`, or `"ntfy"` using stdlib `urllib.request` only; masks webhook secret paths/tokens in error messages.
+    - Auto-detects `"discord"`, `"slack"`, or `"ntfy"` using stdlib `urllib.request` only; validates public `http(s)` targets via `validate_public_http_url`, disables redirects on live calls, and masks webhook userinfo/paths/tokens in error messages.
   - `--test-notify` sends a test desktop notification (and tests configured `webhook_url` if reachable via backend config) and exits `0`.
 - **Manual Intake Helper (`worker/manual_intake.py`):**
   - Shared backend/worker interfaces:
-    - `fetch_job_from_url(url: str, *, timeout: int = 10, session: Any = None) -> dict[str, Any]` (SSRF-safe URL validation blocking loopback/private/link-local/reserved hosts; JSON-LD `JobPosting` → OpenGraph/HTML fallback via `requests` + `BeautifulSoup`, no headless browser).
-    - `score_single_job(job: dict[str, Any], location: dict[str, Any], config: dict[str, Any], resume_text: str) -> JobScoreResult` (reuses Stage 2 provider-agnostic LLM routing).
+    - `fetch_job_from_url(url: str, *, timeout: int = 10, session: Any = None) -> dict[str, Any]` (SSRF-safe pinned-IP session with `trust_env=False`, `allow_redirects=False`, and 2 MiB response cap blocking loopback/private/CGNAT/link-local/reserved hosts; JSON-LD `JobPosting` → OpenGraph/HTML fallback via `requests` + `BeautifulSoup`, no headless browser).
+    - `score_single_job(job: dict[str, Any], location: dict[str, Any], config: dict[str, Any], resume_text: str) -> JobScoreResult` (reuses Stage 2 `score_job_with_provider`).
 - **Clean Cancellation (`SIGTERM`):** `worker/scrape_and_score.py` handles `SIGTERM` on the main thread cleanly via `KeyboardInterrupt` so `POST /api/scrape/stop` stops in-flight scrapes without partial writes.
+- **Proxy Support & Diagnostics (`PROXIES`, `JOBSPY_PROXY_SITES`, `--proxy-sites`, `--test-proxies`):**
+  - `worker/requirements.txt` includes `PySocks` so `socks5://` and `socks5h://` proxies work on `requests`-based JobSpy boards (`linkedin`, `indeed`) in addition to `curl_cffi`-based boards (`glassdoor`, `zip_recruiter`).
+  - **Normalization & Docker host rewrite:** Inside Docker (`/.dockerenv` present), proxy URLs pointing to `localhost:<port>` or `127.0.0.1:<port>` (with optional scheme and `user:pass@` auth) are automatically rewritten to `host.docker.internal:<port>`, while preserving JobSpy's bare `localhost` / `http://localhost` direct-bypass sentinel verbatim.
+  - **Credential masking:** Proxy `user:pass@` credentials (scheme-prefixed and bare `user:pass@host:port`) are masked as `***:***@` in logs, warnings, `--test-proxies` output, and persisted `scrape_runs.errors`.
+  - **Selective JobSpy proxy routing:** `JOBSPY_PROXY_SITES` (env) / `--proxy-sites` (CLI) defaults to `linkedin,zip_recruiter` so unproxied boards (`indeed`, `glassdoor`) remain direct and conserve proxy bandwidth; supports `all`/`*`, `none`, or any comma-separated subset of JobSpy sites.
+  - **`--test-proxies` CLI diagnostic:** Tests configured `PROXIES` across both `requests` and `curl_cffi` (reporting masked URL, Docker rewrite, exit IP, HTTP status, and latency) and runs lightweight JobSpy site probes without requiring the backend API/LLM or modifying SQLite / sending notifications.
+- **Built In Scraper Enhancements (`worker/builtin_scraper.py`):**
+  - Supports optional `hours` → `daysSinceUpdated` server-side query filtering (`<=24h→1`, `<=72h→3`, `<=168h→7`, `<=720h→30`).
+  - Supports path-based Built In slugs (e.g., `builtin.com/jobs/remote`) in addition to regional host slugs (e.g., `builtinchicago.org`).
+  - Selective detail-page enrichment via `fetch_builtin_job_detail(url)` extracts full job descriptions, `datePosted`, and `baseSalary` from `@graph JobPosting` JSON-LD for new non-blocked Built In jobs before Stage 1 YoE/cohort filtering and Stage 2 LLM scoring (capped per location, graceful fallback on failure).
 
 ### Stage 1 — Local Filter ($0)
 1. **Recency Lookback (`stale_posting`, non-persisted):** Every posting with a parseable `posted_at` timestamp (including relative ages parsed from Built In cards such as `"20 Days Ago"`, `"6 Hours Ago"`, `"Yesterday"`) MUST fall within the effective `--hours` window (default `config.lookback_hours`). Older listings are dropped before Stage 2 scoring and counted toward run `filtered_count`, but are **not** permanently written to `filtered_fingerprints` so wider future `--hours` runs can still consider them.
@@ -568,4 +581,9 @@ All frontend requests MUST use relative paths (`/api/...`).
 - **Hard Gate 1 (True Work Location):** Reject relocation-bait jobs advertised in one region/state for an office in another (`rejection_reason = "location_mismatch"`, `should_add = False`). Compare job work location against `location.name` + `location.location_notes` (never reject solely because the candidate's current resume city differs from the target location).
 - **Hard Gate 2 (Dynamic Clearance Compatibility):** Driven by `config.clearance_status` (`None` < `Public Trust` < `Secret` < `Top Secret` < `TS/SCI`). Always set `clearance_mentioned = True` if the **job posting** mentions any security clearance (ignoring resume). Reject any job requiring an active clearance **strictly above** `config.clearance_status` as `clearance_mismatch` **UNLESS** the description explicitly states willingness to sponsor or obtain/upgrade it.
 - **YoE & Seniority Alignment:** Treat `"applied experience"` identically to professional years of experience and penalize roles whose seniority or experience requirements clearly exceed `config.experience_range`.
-- **Threshold Enforcement:** If `rejection_reason == "none"` and `confidence_score < config.confidence_threshold`, coerce `should_add = False` and `rejection_reason = "below_threshold"`.
+- **Prompt Injection Hardening:** Untrusted job posting fields are wrapped inside `<untrusted_job_posting>` delimiters with explicit data-only instruction hierarchy.
+- **Threshold Enforcement (Fail-Closed):** `enforce_score_gates(result, confidence_threshold)` reconciles Stage 2 structured output deterministically:
+  - Hard gates (`location_mismatch`, `clearance_mismatch`) always force `should_add = False`.
+  - Scores `< config.confidence_threshold` always force `should_add = False` and `rejection_reason = "below_threshold"`.
+  - Explicit `rejection_reason = "below_threshold"` OR explicit `should_add = False` (even when `confidence_score >= config.confidence_threshold`) fails closed: preserves `should_add = False`, sets `rejection_reason = "below_threshold"`, and clamps `confidence_score` to `max(0, config.confidence_threshold - 1)` so score and decision never contradict.
+  - **Clearance Mention Guardrail:** `_enrich_score_from_job()` enforces job-only `clearance_mentioned` in both directions — promoting `False → True` when explicit clearance terms appear in the job title/description, clearing hallucinated `True → False` when no high-precision job clearance terms appear (case-sensitive `TS|SCI|SCIF|NACI|SSBI|SAP`, avoiding false matches on terms like `"Kubernetes Secret"` or `"FDA clearance"`), and resetting orphaned `clearance_mismatch` → `"none"` when clearing a hallucinated mention.

@@ -39,11 +39,11 @@ export default function AddLocationModal({
   useEffect(() => {
     if (!isOpen) return;
     const handleKey = (e) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !submitting) onClose();
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [isOpen, onClose]);
+  }, [isOpen, submitting, onClose]);
 
   if (!isOpen) return null;
 
@@ -82,9 +82,14 @@ export default function AddLocationModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-      onClick={onClose}
+      onClick={() => {
+        if (!submitting) onClose();
+      }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-location-modal-title"
         className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
@@ -95,10 +100,10 @@ export default function AddLocationModal({
               <MapPin className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-zinc-100">
+              <h2 id="add-location-modal-title" className="text-sm font-semibold text-zinc-100">
                 {isEditing ? `Edit Location: ${initialLocation.name}` : 'Add Location Sub-Sheet'}
               </h2>
-              <p className="text-xs text-zinc-500">
+              <p className="text-xs text-zinc-400">
                 Configure search geography and AI scoring notes.
               </p>
             </div>
@@ -158,7 +163,7 @@ export default function AddLocationModal({
               htmlFor="loc-builtin"
               className="block text-xs font-medium uppercase tracking-wider text-zinc-400"
             >
-              BuiltIn Slug <span className="text-zinc-600 normal-case">(optional)</span>
+              BuiltIn Slug <span className="text-zinc-400 normal-case">(optional)</span>
             </label>
             <input
               id="loc-builtin"
@@ -183,6 +188,7 @@ export default function AddLocationModal({
             <button
               type="button"
               role="switch"
+              aria-label="Toggle scraping enabled"
               aria-checked={enabled}
               onClick={() => setEnabled((prev) => !prev)}
               className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${

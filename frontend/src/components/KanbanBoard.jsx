@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   DndContext,
   DragOverlay,
+  KeyboardSensor,
   PointerSensor,
   closestCorners,
   pointerWithin,
@@ -52,25 +53,30 @@ function KanbanColumn({
     id: column.id,
   });
 
-  const sortedJobs = useMemo(
-    () => sortColumnJobs(column.id, jobs, sortBy),
-    [column.id, jobs, sortBy]
-  );
-
-  const firstAgingIndex =
-    column.id === 'Inbox'
-      ? sortedJobs.findIndex((j) => isJobAging(j))
-      : -1;
-
-  const agingCount =
-    column.id === 'Inbox'
-      ? sortedJobs.filter((j) => isJobAging(j)).length
-      : 0;
-
-  const followupCount =
-    column.id === 'Applied' || column.id === 'Waiting'
-      ? sortedJobs.filter((j) => needsFollowUp(j, followupDays)).length
-      : 0;
+  const { sortedJobs, firstAgingIndex, agingCount, followupCount } = useMemo(() => {
+    const sorted = sortColumnJobs(column.id, jobs, sortBy);
+    let firstAging = -1;
+    let aging = 0;
+    let followup = 0;
+    if (column.id === 'Inbox') {
+      for (let i = 0; i < sorted.length; i += 1) {
+        if (isJobAging(sorted[i])) {
+          if (firstAging === -1) firstAging = i;
+          aging += 1;
+        }
+      }
+    } else if (column.id === 'Applied' || column.id === 'Waiting') {
+      for (let i = 0; i < sorted.length; i += 1) {
+        if (needsFollowUp(sorted[i], followupDays)) followup += 1;
+      }
+    }
+    return {
+      sortedJobs: sorted,
+      firstAgingIndex: firstAging,
+      agingCount: aging,
+      followupCount: followup,
+    };
+  }, [column.id, jobs, sortBy, followupDays]);
 
   return (
     <section
@@ -140,14 +146,14 @@ function KanbanColumn({
             className={`flex h-28 flex-col items-center justify-center rounded-xl border border-dashed text-center px-4 transition-colors ${
               isOver
                 ? 'border-sky-500/60 bg-sky-500/10 text-sky-300'
-                : 'border-zinc-800/80 text-zinc-600'
+                : 'border-zinc-800/80 text-zinc-400'
             }`}
           >
             <p className="text-xs font-medium">
               {isOver ? `Drop to move to ${column.label}` : 'No jobs here'}
             </p>
             {!isOver && column.id === 'Inbox' && (
-              <p className="mt-1 text-[11px] text-zinc-600">
+              <p className="mt-1 text-[11px] text-zinc-400">
                 Click Run Scrape above to fetch matches
               </p>
             )}
@@ -192,7 +198,7 @@ function columnCollisionDetection(args) {
   return closestCorners(args);
 }
 
-export default function KanbanBoard({
+function KanbanBoard({
   jobs = [],
   loading,
   followupDays = DEFAULT_FOLLOWUP_DAYS,
@@ -217,7 +223,8 @@ export default function KanbanBoard({
       activationConstraint: {
         distance: 6,
       },
-    })
+    }),
+    useSensor(KeyboardSensor)
   );
 
   const availableBoards = useMemo(() => {
@@ -385,6 +392,7 @@ export default function KanbanBoard({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
+              aria-label="Filter jobs"
               placeholder="Filter title, company, board…"
               className="w-56 sm:w-64 rounded-lg border border-zinc-800 bg-zinc-900/90 pl-8 pr-7 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500/60 focus:outline-none focus:ring-1 focus:ring-sky-500/30"
             />
@@ -642,3 +650,5 @@ export default function KanbanBoard({
     </div>
   );
 }
+
+export default React.memo(KanbanBoard);

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -17,12 +17,13 @@ import {
 import StatusBar from './components/StatusBar';
 import LocationTabs from './components/LocationTabs';
 import KanbanBoard from './components/KanbanBoard';
-import JobDrawer from './components/JobDrawer';
-import ArchiveView from './components/ArchiveView';
-import AnalyticsView from './components/AnalyticsView';
-import SettingsView from './components/SettingsView';
-import AddLocationModal from './components/AddLocationModal';
-import AddJobModal from './components/AddJobModal';
+
+const JobDrawer = lazy(() => import('./components/JobDrawer'));
+const ArchiveView = lazy(() => import('./components/ArchiveView'));
+const AnalyticsView = lazy(() => import('./components/AnalyticsView'));
+const SettingsView = lazy(() => import('./components/SettingsView'));
+const AddLocationModal = lazy(() => import('./components/AddLocationModal'));
+const AddJobModal = lazy(() => import('./components/AddJobModal'));
 
 const PRESET_HOURS = LOOKBACK_PRESETS.map((p) => p.hours);
 const ALL_SOURCE_IDS = SCRAPE_SOURCES.map((s) => s.id);
@@ -112,6 +113,22 @@ export default function App() {
   const handleResetSources = useCallback(() => {
     setSelectedSources(null);
   }, []);
+
+  const handleMoveJobCb = useCallback(
+    (job, status) => {
+      handleUpdateJobStatus(job, status).catch(() => {});
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  const handleIgnoreJobCb = useCallback(
+    (job) => {
+      handleUpdateJobStatus(job, 'Ignored').catch(() => {});
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
 
   const fetchLocationsAndRuns = useCallback(async () => {
     const [locs, latestRuns] = await Promise.all([
@@ -230,12 +247,24 @@ export default function App() {
     let pollInFlight = false;
 
     const poll = async () => {
-      if (cancelled || pollInFlight) return;
+      if (cancelled || pollInFlight || document.hidden) return;
       pollInFlight = true;
       try {
         const status = await api.getScrapeStatus();
         if (cancelled) return;
-        setScrapeStatus(status);
+        setScrapeStatus((prev) => {
+          if (
+            prev &&
+            prev.running === status?.running &&
+            prev.cancelled === status?.cancelled &&
+            prev.exit_code === status?.exit_code &&
+            prev.last_line === status?.last_line &&
+            (prev.logs?.length ?? 0) === (status?.logs?.length ?? 0)
+          ) {
+            return prev;
+          }
+          return status;
+        });
         if (!status?.running && wasRunningRef.current) {
           wasRunningRef.current = false;
           await handleScrapeFinished(status);
@@ -247,10 +276,15 @@ export default function App() {
       }
     };
 
+    const handleVisibility = () => {
+      if (!document.hidden) poll();
+    };
     const intervalId = window.setInterval(poll, 2500);
+    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       cancelled = true;
       window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [isScraping, handleScrapeFinished]);
 
@@ -752,70 +786,90 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 flex flex-col min-h-0">
-        {activeTab === 'analytics' ? (
-          <AnalyticsView
-            locations={locations}
-            refreshKey={analyticsRefreshKey}
-          />
-        ) : activeTab === 'archive' ? (
-          <ArchiveView
-            refreshKey={archiveRefreshKey}
-            onSelectJob={setSelectedJob}
-            onRestoreJob={(job) => handleUpdateJobStatus(job, 'Inbox')}
-            onCountChange={setArchivedCount}
-          />
-        ) : activeTab === 'settings' ? (
-          <SettingsView
-            onConfigOrResumeUpdated={handleConfigOrResumeUpdated}
-          />
-        ) : (
-          <KanbanBoard
-            jobs={jobs}
-            loading={jobsLoading}
-            followupDays={config?.followup_days ?? DEFAULT_FOLLOWUP_DAYS}
-            onMoveJob={(job, status) => {
-              handleUpdateJobStatus(job, status).catch(() => {});
-            }}
-            onSelectJob={setSelectedJob}
-            onIgnoreJob={(job) => {
-              handleUpdateJobStatus(job, 'Ignored').catch(() => {});
-            }}
-            onBulkUpdateJobs={handleBulkUpdateJobs}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center py-16 text-xs text-zinc-400">
+              Loading view…
+            </div>
+          }
+        >
+          {activeTab === 'analytics' ? (
+            <AnalyticsView
+              locations={locations}
+              refreshKey={analyticsRefreshKey}
+            />
+          ) : activeTab === 'archive' ? (
+            <ArchiveView
+              refreshKey={archiveRefreshKey}
+              onSelectJob={setSelectedJob}
+              onRestoreJob={(job) => handleUpdateJobStatus(job, 'Inbox')}
+              onCountChange={setArchivedCount}
+            />
+          ) : activeTab === 'settings' ? (
+            <SettingsView
+              onConfigOrResumeUpdated={handleConfigOrResumeUpdated}
+            />
+          ) : (
+            <KanbanBoard
+              jobs={jobs}
+              loading={jobsLoading}
+              followupDays={config?.followup_days ?? DEFAULT_FOLLOWUP_DAYS}
+              onMoveJob={handleMoveJobCb}
+              onSelectJob={setSelectedJob}
+              onIgnoreJob={handleIgnoreJobCb}
+              onBulkUpdateJobs={handleBulkUpdateJobs}
+            />
+          )}
+        </Suspense>
       </main>
 
       {/* Slide-Over Job Detail Drawer */}
-      <JobDrawer
-        job={selectedJob}
-        onClose={() => setSelectedJob(null)}
-        onUpdateStatus={(job, status) => handleUpdateJobStatus(job, status)}
-        onSaveNotes={handleSaveJobNotes}
-      />
+      {selectedJob && (
+        <Suspense fallback={null}>
+          <JobDrawer
+            job={selectedJob}
+            onClose={() => setSelectedJob(null)}
+            onUpdateStatus={(job, status) => handleUpdateJobStatus(job, status)}
+            onSaveNotes={handleSaveJobNotes}
+          />
+        </Suspense>
+      )}
 
       {/* Add / Edit Location Modal */}
-      <AddLocationModal
-        isOpen={locationModalOpen}
-        initialLocation={editingLocation}
-        onClose={() => {
-          setLocationModalOpen(false);
-          setEditingLocation(null);
-        }}
-        onSave={handleSaveLocation}
-      />
+      {locationModalOpen && (
+        <Suspense fallback={null}>
+          <AddLocationModal
+            isOpen={locationModalOpen}
+            initialLocation={editingLocation}
+            onClose={() => {
+              setLocationModalOpen(false);
+              setEditingLocation(null);
+            }}
+            onSave={handleSaveLocation}
+          />
+        </Suspense>
+      )}
 
       {/* Manual Add Job Modal */}
-      <AddJobModal
-        isOpen={addJobModalOpen}
-        locations={locations}
-        defaultLocationId={typeof activeTab === 'number' ? activeTab : null}
-        onClose={() => setAddJobModalOpen(false)}
-        onCreated={handleJobCreated}
-      />
+      {addJobModalOpen && (
+        <Suspense fallback={null}>
+          <AddJobModal
+            isOpen={addJobModalOpen}
+            locations={locations}
+            defaultLocationId={typeof activeTab === 'number' ? activeTab : null}
+            onClose={() => setAddJobModalOpen(false)}
+            onCreated={handleJobCreated}
+          />
+        </Suspense>
+      )}
 
       {/* Toast Notification */}
       {toast && (
-        <div className="fixed bottom-4 right-4 z-50 max-w-sm">
+        <div
+          className="fixed bottom-4 right-4 z-50 max-w-sm"
+          role={toast.type === 'err' ? 'alert' : 'status'}
+          aria-live={toast.type === 'err' ? 'assertive' : 'polite'}
+        >
           <div
             className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-xl backdrop-blur-md ${
               toast.type === 'ok'

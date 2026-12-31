@@ -20,24 +20,30 @@ try:
 except ImportError:  # pragma: no cover
     BeautifulSoup = None  # type: ignore[assignment]
 
-REQUEST_TIMEOUT_SECONDS = 10
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
-DEFAULT_HEADERS = {
-    "User-Agent": USER_AGENT,
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-}
+if __package__:
+    from ._common import (
+        DEFAULT_HTML_HEADERS as DEFAULT_HEADERS,
+        REQUEST_TIMEOUT_SECONDS,
+        collapse_ws as _collapse_ws,
+        extract_salary as _extract_salary,
+        format_salary_range,
+        is_http_url,
+        normalize_work_mode as _normalize_work_mode,
+        strip_html,
+    )
+else:
+    from _common import (  # type: ignore[no-redef]
+        DEFAULT_HTML_HEADERS as DEFAULT_HEADERS,
+        REQUEST_TIMEOUT_SECONDS,
+        collapse_ws as _collapse_ws,
+        extract_salary as _extract_salary,
+        format_salary_range,
+        is_http_url,
+        normalize_work_mode as _normalize_work_mode,
+        strip_html,
+    )
 
-SALARY_RE = re.compile(
-    r"\$\s?\d[\d,]*(?:\.\d+)?\s*[kK]?(?:\s*[-–—to]+\s*\$?\s*\d[\d,]*(?:\.\d+)?\s*[kK]?)?"
-    r"(?:\s*(?:/\s*(?:yr|year|hr|hour)|per\s+(?:year|hour)|annually|hourly))?"
-    r"|\b\d{2,3}\s*[kK]\s*[-–—]\s*\d{2,3}\s*[kK](?:\s*(?:annually|/yr|per\s+year))?",
-    re.IGNORECASE,
-)
+_BUILTIN_HOST_RE = re.compile(r"^(?:www\.)?builtin[a-z]*\.(?:com|org)$", re.IGNORECASE)
 
 RELATIVE_POSTED_RE = re.compile(
     r"(?i)\b(?:reposted\s+)?(?:(?P<num>\d+)\+?\s*(?P<unit>minute|min|hour|hr|day|week|wk|month|mo)s?\s+ago"
@@ -88,59 +94,94 @@ def parse_relative_posted_at(
     return (now - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _collapse_ws(text: Optional[str]) -> str:
-    if not text:
-        return ""
-    return re.sub(r"\s+", " ", text).strip()
-
-
 def _infer_work_mode(*texts: Optional[str]) -> str:
-    combined = " ".join(_collapse_ws(t) for t in texts if t).lower()
-    if not combined:
-        return "Unknown"
-    if "hybrid" in combined:
-        return "Hybrid"
-    if "remote" in combined or "work from home" in combined or "wfh" in combined:
-        return "Remote"
-    if any(
-        token in combined
-        for token in (
-            "in office",
-            "in-office",
-            "onsite",
-            "on-site",
-            "on site",
-            "in person",
-            "in-person",
-        )
-    ):
-        return "Onsite"
-    return "Unknown"
+    return _normalize_work_mode(" ".join(_collapse_ws(t) for t in texts if t))
 
 
-def _extract_salary(text: str) -> Optional[str]:
-    if not text:
-        return None
-    match = SALARY_RE.search(text)
-    if not match:
-        return None
-    return _collapse_ws(match.group(0))
+def _is_allowed_builtin_host(hostname: str) -> bool:
+    return bool(_BUILTIN_HOST_RE.match((hostname or "").strip().lower().rstrip(".")))
+
+
+def _is_allowed_builtin_url(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw or "\\" in raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() not in {"http", "https"}:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.port not in (None, 80, 443):
+        return False
+    return _is_allowed_builtin_host(parsed.hostname or "")
 
 
 def _sanitize_slug(builtin_slug: str) -> str:
-    slug = (builtin_slug or "").strip()
-    if not slug:
+    raw = (builtin_slug or "").strip()
+    if not raw or "\\" in raw:
         return ""
-    if "://" in slug:
-        parsed = urlparse(slug)
-        slug = parsed.netloc or parsed.path
-    return slug.strip().strip("/").lower()
+    candidate = raw if "://" in raw else f"https://{raw}"
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return ""
+    if (parsed.scheme or "").lower() not in {"http", "https"}:
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    if parsed.port not in (None, 80, 443):
+        return ""
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not _is_allowed_builtin_host(host):
+        return ""
+    # Strip query/fragment and preserve path casing per RFC 3986
+    path = (parsed.path or "").strip("/")
+    return f"{host}/{path}" if path else host
+
+
+def _build_search_base_url(builtin_slug: str) -> tuple[str, str]:
+    """Return ``(site_origin, search_base_url)`` for host or path-based Built In slugs."""
+    slug = _sanitize_slug(builtin_slug)
+    if not slug:
+        return "", ""
+    if "/" in slug:
+        host, path = slug.split("/", 1)
+        origin = f"https://{host}"
+        return origin, f"{origin}/{path}"
+    origin = f"https://{slug}"
+    return origin, f"{origin}/jobs"
+
+
+def _hours_to_days_since_updated(hours: Optional[int]) -> Optional[int]:
+    """Map lookback hours to Built In's supported ``daysSinceUpdated`` query buckets."""
+    if hours is None or isinstance(hours, bool):
+        return None
+    try:
+        hrs = int(hours)
+    except (TypeError, ValueError):
+        return None
+    if hrs <= 0:
+        return None
+    if hrs <= 24:
+        return 1
+    if hrs <= 72:
+        return 3
+    if hrs <= 168:
+        return 7
+    if hrs <= 720:
+        return 30
+    return None
 
 
 def _parse_json_ld_jobs(
     soup: Any,
     base_url: str,
     default_location: str,
+    *,
+    allow_missing_url: bool = False,
 ) -> list[dict[str, Any]]:
     """Extract jobs from embedded JSON-LD JobPosting scripts when available."""
     results: list[dict[str, Any]] = []
@@ -186,8 +227,8 @@ def _parse_json_ld_jobs(
                 company = "Unknown Company"
 
             raw_url = str(item.get("url") or item.get("@id") or "").strip()
-            job_url = urljoin(base_url, raw_url) if raw_url else ""
-            if not job_url:
+            job_url = urljoin(base_url, raw_url) if raw_url else (base_url if allow_missing_url else "")
+            if not job_url or not is_http_url(job_url):
                 continue
 
             loc_parts: list[str] = []
@@ -207,40 +248,24 @@ def _parse_json_ld_jobs(
             location_text = "; ".join(loc_parts) or default_location
 
             loc_type = str(item.get("jobLocationType") or "")
-            raw_desc = str(item.get("description") or "")
-            if "<" in raw_desc and ">" in raw_desc and BeautifulSoup is not None:
-                description = _collapse_ws(
-                    BeautifulSoup(raw_desc, "html.parser").get_text(" ", strip=True)
-                )
-            else:
-                description = _collapse_ws(raw_desc)
+            description = strip_html(item.get("description") or "")
 
             work_mode = _infer_work_mode(loc_type, location_text, title)
 
             salary_text: Optional[str] = None
             base_salary = item.get("baseSalary")
             if isinstance(base_salary, dict):
+                currency = base_salary.get("currency") or "USD"
                 val = base_salary.get("value")
                 if isinstance(val, dict):
-                    min_val = val.get("minValue")
-                    max_val = val.get("maxValue")
-                    if min_val is not None and max_val is not None:
-                        def _fmt(v: Any) -> str:
-                            if isinstance(v, float) and v.is_integer():
-                                return f"{int(v):,}"
-                            if isinstance(v, (int, float)):
-                                return f"{v:,}"
-                            return str(v)
-
-                        salary_text = f"${_fmt(min_val)} - ${_fmt(max_val)}"
-                    elif val.get("value") is not None:
-                        raw_v = val.get("value")
-                        if isinstance(raw_v, float) and raw_v.is_integer():
-                            salary_text = f"${int(raw_v):,}"
-                        elif isinstance(raw_v, (int, float)):
-                            salary_text = f"${raw_v:,}"
-                        else:
-                            salary_text = f"${raw_v}"
+                    salary_text = format_salary_range(
+                        val.get("minValue") if "minValue" in val else val.get("value"),
+                        val.get("maxValue"),
+                        currency=currency,
+                        interval=val.get("unitText") or "",
+                    )
+                else:
+                    salary_text = format_salary_range(val, None, currency=currency)
             if not salary_text:
                 salary_text = _extract_salary(description)
 
@@ -323,6 +348,8 @@ def parse_builtin_html(
             continue
 
         job_url = urljoin(base_url, href)
+        if not is_http_url(job_url):
+            continue
         norm_url = job_url.rstrip("/")
         if norm_url in seen_urls:
             continue
@@ -395,11 +422,79 @@ def parse_builtin_html(
     return jobs
 
 
+def fetch_builtin_job_detail(
+    url: str,
+    *,
+    timeout: int = REQUEST_TIMEOUT_SECONDS,
+    session: Any = None,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Fetch a Built In job detail page and extract ``(description, posted_at, extracted_salary)`` from JSON-LD.
+
+    Restricts requests (and redirects) to Built In hosts only. Never raises unhandled exceptions;
+    returns ``(None, None, None)`` on disallowed host, non-200, or parse/network error.
+    """
+    cleaned_url = (url or "").strip()
+    if not _is_allowed_builtin_url(cleaned_url):
+        return None, None, None
+    if (requests is None and session is None) or BeautifulSoup is None:
+        return None, None, None
+
+    http_client = session if session is not None else requests
+    try:
+        if session is not None:
+            response = http_client.get(
+                cleaned_url,
+                headers=DEFAULT_HEADERS,
+                timeout=timeout,
+            )
+        else:
+            current_url = cleaned_url
+            response = None
+            for _ in range(4):
+                response = http_client.get(
+                    current_url,
+                    headers=DEFAULT_HEADERS,
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    location_hdr = response.headers.get("Location")
+                    if not location_hdr:
+                        return None, None, None
+                    next_url = urljoin(current_url, location_hdr)
+                    if not _is_allowed_builtin_url(next_url):
+                        return None, None, None
+                    current_url = next_url
+                    continue
+                break
+            if response is None:
+                return None, None, None
+        if response.status_code != 200:
+            return None, None, None
+        soup = BeautifulSoup(response.text, "html.parser")
+        parsed = _parse_json_ld_jobs(soup, cleaned_url, "", allow_missing_url=True)
+        if not parsed:
+            return None, None, None
+        norm_target = cleaned_url.rstrip("/").lower()
+        exact = next(
+            (p for p in parsed if str(p.get("url") or "").rstrip("/").lower() == norm_target),
+            None,
+        )
+        item = exact or max(parsed, key=lambda p: len(str(p.get("description") or "")))
+        description = _collapse_ws(str(item.get("description") or "")) or None
+        posted_at = item.get("posted_at") or None
+        extracted_salary = item.get("extracted_salary") or None
+        return description, posted_at, extracted_salary
+    except Exception:
+        return None, None, None
+
+
 def scrape_builtin(
     builtin_slug: Optional[str],
     target_roles: Optional[list[str]] = None,
     location_name: str = "",
     *,
+    hours: Optional[int] = None,
     max_requests: int = 2,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
     session: Any = None,
@@ -423,15 +518,24 @@ def scrape_builtin(
         warnings.append(f"Built In ({slug}) skipped: 'beautifulsoup4' package is not installed.")
         return jobs, warnings
 
-    base_url = f"https://{slug}"
+    base_url, search_base_url = _build_search_base_url(slug)
+    days_param = _hours_to_days_since_updated(hours)
     cleaned_roles = [r.strip() for r in (target_roles or []) if str(r).strip()]
     if cleaned_roles:
         candidate_urls = [
-            f"{base_url}/jobs?search={quote_plus(role)}"
+            (
+                f"{search_base_url}?search={quote_plus(role)}&daysSinceUpdated={days_param}"
+                if days_param is not None
+                else f"{search_base_url}?search={quote_plus(role)}"
+            )
             for role in cleaned_roles[: max(1, max_requests)]
         ]
     else:
-        candidate_urls = [f"{base_url}/jobs"]
+        candidate_urls = [
+            f"{search_base_url}?daysSinceUpdated={days_param}"
+            if days_param is not None
+            else search_base_url
+        ]
 
     urls_to_fetch = candidate_urls[: max(1, max_requests)]
     http_client = session if session is not None else requests

@@ -15,8 +15,24 @@ try:
 except ImportError:  # pragma: no cover
     requests = None  # type: ignore[assignment]
 
+if __package__:
+    from ._common import (
+        REQUEST_TIMEOUT_SECONDS,
+        collapse_ws as _collapse_ws,
+        format_salary_range,
+        is_http_url,
+        normalize_iso_utc as _normalize_iso_utc,
+    )
+else:
+    from _common import (  # type: ignore[no-redef]
+        REQUEST_TIMEOUT_SECONDS,
+        collapse_ws as _collapse_ws,
+        format_salary_range,
+        is_http_url,
+        normalize_iso_utc as _normalize_iso_utc,
+    )
+
 USAJOBS_API_URL = "https://data.usajobs.gov/api/search"
-REQUEST_TIMEOUT_SECONDS = 10
 MAX_ROLES_PER_LOCATION = 3
 MAX_SEARCH_TERMS_PER_LOCATION = 2
 RESULTS_PER_PAGE = 25
@@ -37,12 +53,6 @@ _PLACEHOLDER_VALUES = frozenset(
 )
 
 
-def _collapse_ws(text: Optional[str]) -> str:
-    if not text:
-        return ""
-    return re.sub(r"\s+", " ", text).strip()
-
-
 def _clean_credential(raw: Optional[str]) -> str:
     cleaned = (raw or "").strip().strip('"').strip("'").strip()
     if cleaned.lower() in _PLACEHOLDER_VALUES:
@@ -60,75 +70,18 @@ def _is_truthy(value: Any) -> bool:
     return False
 
 
-def _normalize_iso_utc(value: Any) -> Optional[str]:
-    if value is None or isinstance(value, bool):
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if len(text) == 10 and text[4:5] == "-" and text[7:8] == "-":
-        return f"{text}T00:00:00Z"
-    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _format_amount(raw: Any) -> Optional[str]:
-    if raw is None or isinstance(raw, bool):
-        return None
-    text = str(raw).strip().replace(",", "").replace("$", "")
-    if not text:
-        return None
-    try:
-        num = float(text)
-    except ValueError:
-        return None
-    if num.is_integer():
-        return f"${int(num):,}"
-    return f"${num:,.2f}"
-
-
 def _format_usajobs_salary(remuneration: Any) -> Optional[str]:
     if not isinstance(remuneration, list) or not remuneration:
         return None
     first = remuneration[0]
     if not isinstance(first, dict):
         return None
-
-    low = _format_amount(first.get("MinimumRange"))
-    high = _format_amount(first.get("MaximumRange"))
-    if not low and not high:
-        return None
-
-    if low and high and low != high:
-        amount = f"{low} - {high}"
-    else:
-        amount = low or high or ""
-
-    interval = _collapse_ws(
-        str(first.get("RateIntervalCode") or first.get("Description") or "")
-    ).lower()
-    suffix = ""
-    if interval in {"pa", "per year", "yearly", "annually"} or "year" in interval or "annual" in interval:
-        suffix = "/yr"
-    elif interval in {"ph", "per hour", "hourly"} or "hour" in interval:
-        suffix = "/hr"
-    elif interval in {"pm", "per month", "monthly"} or "month" in interval:
-        suffix = "/mo"
-    elif interval in {"pw", "per week", "weekly"} or "week" in interval:
-        suffix = "/wk"
-    elif interval in {"pd", "per day", "daily"} or "day" in interval:
-        suffix = "/day"
-    elif "bi-weekly" in interval or "biweekly" in interval:
-        suffix = "/biweekly"
-    return f"{amount}{suffix}"
+    return format_salary_range(
+        first.get("MinimumRange"),
+        first.get("MaximumRange"),
+        currency="USD",
+        interval=str(first.get("RateIntervalCode") or first.get("Description") or ""),
+    )
 
 
 def _build_description(descriptor: dict[str, Any], details: dict[str, Any]) -> str:
@@ -189,7 +142,7 @@ def parse_usajobs_response(payload: Any, default_location: str = "") -> list[dic
                     if text:
                         url = text
                         break
-        if not title or not url:
+        if not title or not url or not is_http_url(url):
             continue
 
         company = _collapse_ws(str(desc.get("OrganizationName") or "")) or "U.S. Government"
@@ -331,12 +284,14 @@ def scrape_usajobs(
         if idx > 0 and session is None:
             time.sleep(random.uniform(1.0, 1.5))
         try:
-            response = http_client.get(
-                USAJOBS_API_URL,
-                headers=headers,
-                params=params,
-                timeout=timeout,
-            )
+            req_kwargs: dict[str, Any] = {
+                "headers": headers,
+                "params": params,
+                "timeout": timeout,
+            }
+            if session is None:
+                req_kwargs["allow_redirects"] = False
+            response = http_client.get(USAJOBS_API_URL, **req_kwargs)
             if response.status_code != 200:
                 warnings.append(
                     f"USAJOBS returned HTTP {response.status_code} for '{role}' ({loc_label})"

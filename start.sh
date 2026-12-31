@@ -56,25 +56,30 @@ get_env() {
 set_env() {
   local key="$1"
   local val="$2"
-  local tmp_file=".env.tmp.$$"
-  KEY="$key" VAL="$val" awk '
-    BEGIN { key = ENVIRON["KEY"]; val = ENVIRON["VAL"]; found = 0 }
-    {
-      line = $0
-      sub(/^[[:space:]]*#?[[:space:]]*/, "", line)
-      if (index(line, key "=") == 1) {
-        if (!found) {
-          print key "=" val
-          found = 1
+  local tmp_file
+  (
+    umask 077
+    tmp_file="$(mktemp "${PWD}/.env.tmp.XXXXXX")"
+    KEY="$key" VAL="$val" awk '
+      BEGIN { key = ENVIRON["KEY"]; val = ENVIRON["VAL"]; found = 0 }
+      {
+        line = $0
+        sub(/^[[:space:]]*#?[[:space:]]*/, "", line)
+        if (index(line, key "=") == 1) {
+          if (!found) {
+            print key "=" val
+            found = 1
+          }
+        } else {
+          print $0
         }
-      } else {
-        print $0
       }
-    }
-    END {
-      if (!found) print key "=" val
-    }
-  ' .env > "$tmp_file" && mv "$tmp_file" .env
+      END {
+        if (!found) print key "=" val
+      }
+    ' .env > "$tmp_file" && mv "$tmp_file" .env
+    chmod 600 .env 2>/dev/null || true
+  )
 }
 
 ensure_host_ollama() {
@@ -103,16 +108,19 @@ ensure_host_ollama() {
 
   if ! curl -fsS --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
     echo "Host Ollama is not running. Starting Ollama..."
+    local ollama_log_dir="${HOME:-.}/.cache/jobtrack"
+    mkdir -p "$ollama_log_dir" && chmod 700 "$ollama_log_dir" 2>/dev/null || true
+    local ollama_log="${ollama_log_dir}/ollama.log"
     if [ "$(uname -s)" = "Darwin" ]; then
       if [ -d "/Applications/Ollama.app" ]; then
         open -a Ollama >/dev/null 2>&1 || true
       elif command -v brew >/dev/null 2>&1 && brew list ollama >/dev/null 2>&1; then
-        brew services start ollama >/dev/null 2>&1 || nohup ollama serve >/tmp/jobtrack-ollama.log 2>&1 &
+        brew services start ollama >/dev/null 2>&1 || nohup ollama serve >"$ollama_log" 2>&1 &
       else
-        nohup ollama serve >/tmp/jobtrack-ollama.log 2>&1 &
+        nohup ollama serve >"$ollama_log" 2>&1 &
       fi
     else
-      nohup ollama serve >/tmp/jobtrack-ollama.log 2>&1 &
+      nohup ollama serve >"$ollama_log" 2>&1 &
     fi
 
     local waited=0
@@ -149,6 +157,7 @@ PROFILE=""
 
 if [ ! -f .env ]; then
   cp .env.example .env
+  chmod 600 .env 2>/dev/null || true
   echo ""
   echo "=== JobTrack First-Time Setup ==="
   echo "Choose how you want to run the AI job scorer (see docs/MODELS.md for hardware details):"
@@ -265,7 +274,7 @@ if [ "$USING_HOST_OLLAMA" -eq 1 ]; then
     echo "Verified: Docker container can reach host Ollama (model: ${LOCAL_LLM_MODEL_VAL})."
   else
     echo "WARNING: Docker container could not reach host Ollama at http://host.docker.internal:11434."
-    echo "  If Ollama is bound only to 127.0.0.1 or blocked by a firewall, restart Ollama with OLLAMA_HOST=0.0.0.0 (see docs/MODELS.md)."
+    echo "  If Ollama is bound only to 127.0.0.1 or blocked by a firewall, restart Ollama with OLLAMA_HOST=0.0.0.0 behind a host firewall blocking external LAN access to port 11434 (see docs/MODELS.md)."
   fi
 fi
 

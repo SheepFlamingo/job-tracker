@@ -38,11 +38,17 @@ export default function ArchiveView({
       setLoading(true);
       setError('');
       try {
-        const allJobs = await api.getJobs({ include_archived: true });
+        const [archived, ignored] = await Promise.all([
+          api.getJobs({ status: 'Archived' }),
+          api.getJobs({ status: 'Ignored' }),
+        ]);
         if (cancelled) return;
-        const hidden = allJobs.filter(
-          (j) => j.status === 'Archived' || j.status === 'Ignored'
-        );
+        const hidden = [...archived, ...ignored].sort((a, b) => {
+          if (b.confidence_score !== a.confidence_score) {
+            return (b.confidence_score ?? 0) - (a.confidence_score ?? 0);
+          }
+          return Date.parse(b.created_at || '') - Date.parse(a.created_at || '');
+        });
         setJobs(hidden);
         if (onCountChange) onCountChange(hidden.length);
       } catch (err) {
@@ -143,6 +149,7 @@ export default function ArchiveView({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              aria-label="Search archive"
               placeholder="Search archive…"
               className="w-52 rounded-lg border border-zinc-800 bg-zinc-900 pl-8 pr-7 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500/60 focus:outline-none"
             />
@@ -197,7 +204,15 @@ export default function ArchiveView({
             return (
               <div
                 key={job.id}
+                role="button"
+                tabIndex={0}
                 onClick={() => onSelectJob(job)}
+                onKeyDown={(e) => {
+                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault();
+                    onSelectJob(job);
+                  }
+                }}
                 className="group flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-4 py-3.5 hover:border-zinc-700 hover:bg-zinc-900 transition-all cursor-pointer"
               >
                 <div className="min-w-0 flex-1 space-y-1.5">

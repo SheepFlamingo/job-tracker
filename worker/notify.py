@@ -11,11 +11,26 @@ import sys
 from typing import Any, Literal, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+
+if __package__:
+    from ._common import validate_public_http_url
+else:
+    from _common import validate_public_http_url  # type: ignore[no-redef]
+
+_STDLIB_URLOPEN = urlopen
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler)
 
 DEFAULT_APP_URL = "http://localhost:8000"
 WEBHOOK_USER_AGENT = (
-    "Mozilla/5.0 (compatible; JobTracker/1.2; +http://localhost:8000)"
+    "Mozilla/5.0 (compatible; JobTracker/1.3; +http://localhost:8000)"
 )
 
 
@@ -51,7 +66,7 @@ $title = [System.Security.SecurityElement]::Escape($env:JT_NOTIFY_TITLE)
 $msg = [System.Security.SecurityElement]::Escape($env:JT_NOTIFY_MSG)
 $url = [System.Security.SecurityElement]::Escape($env:JT_NOTIFY_URL)
 $actionsXml = ""
-if ($url) {
+if ($url -match '^https?://') {
     $actionsXml = "<actions><action content='Open Job Tracker' arguments='$url' activationType='protocol'/></actions>"
 }
 $xmlString = "<toast><visual><binding template='ToastGeneric'><text>$title</text><text>$msg</text></binding></visual>$actionsXml</toast>"
@@ -98,7 +113,7 @@ def _notify_windows(title: str, message: str, url: str) -> bool:
             title=title or "Job Tracker",
             msg=message or "",
         )
-        if url:
+        if url and str(url).strip().lower().startswith(("http://", "https://")):
             toast.add_actions(label="Open Job Tracker", launch=url)
         toast.show()
         return True
@@ -111,7 +126,7 @@ def _notify_linux(title: str, message: str) -> bool:
         return False
     try:
         proc = subprocess.run(
-            ["notify-send", title or "Job Tracker", message or ""],
+            ["notify-send", "--", title or "Job Tracker", message or ""],
             check=False,
             capture_output=True,
             text=True,
@@ -165,13 +180,17 @@ def detect_webhook_provider(webhook_url: str) -> Literal["discord", "slack", "nt
 
 
 def _mask_webhook_url(webhook_url: str) -> str:
-    """Return a redacted URL preserving only scheme and host."""
+    """Return a redacted URL preserving only scheme, hostname, and optional port (never userinfo)."""
     try:
         parsed = urlparse((webhook_url or "").strip())
     except ValueError:
         return "<webhook-url>"
-    if parsed.scheme and parsed.netloc:
-        return f"{parsed.scheme}://{parsed.netloc}/..."
+    host = (parsed.hostname or "").strip()
+    if parsed.scheme and host:
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port_part = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://{host}{port_part}/..."
     return "<webhook-url>"
 
 
@@ -249,6 +268,14 @@ def send_webhook(
 
     provider = detect_webhook_provider(raw_url)
     masked = _mask_webhook_url(raw_url)
+
+    is_real_transport = urlopen is _STDLIB_URLOPEN
+    try:
+        validate_public_http_url(raw_url, resolve_dns=is_real_transport)
+    except ValueError as exc:
+        safe_err = _scrub_webhook_secret(str(exc), raw_url, masked)
+        return False, provider, f"Webhook URL rejected ({masked}): {safe_err}"
+
     safe_title = re.sub(r"[\r\n]+", " ", (title or "Job Tracker")).strip() or "Job Tracker"
     body = _format_webhook_body(message, jobs)
 
@@ -280,7 +307,8 @@ def send_webhook(
                 headers["Click"] = click_url
 
         req = Request(raw_url, data=data, headers=headers, method="POST")
-        with urlopen(req, timeout=timeout) as resp:
+        opener_fn = _NO_REDIRECT_OPENER.open if is_real_transport else urlopen
+        with opener_fn(req, timeout=timeout) as resp:
             status = getattr(resp, "status", None)
             if status is None and hasattr(resp, "getcode"):
                 status = resp.getcode()

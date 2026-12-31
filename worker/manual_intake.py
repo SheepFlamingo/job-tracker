@@ -22,195 +22,44 @@ try:
 except ImportError:  # pragma: no cover
     BeautifulSoup = None  # type: ignore[assignment]
 
-REQUEST_TIMEOUT_SECONDS = 10
+if __package__:
+    from ._common import (
+        DEFAULT_HTML_HEADERS as DEFAULT_HEADERS,
+        REQUEST_TIMEOUT_SECONDS,
+        collapse_ws as _collapse_ws,
+        extract_salary as _extract_salary,
+        is_disallowed_ip as _is_disallowed_ip,
+        make_pinned_http_session,
+        normalize_iso_utc as _normalize_iso_utc,
+        normalize_work_mode as _infer_work_mode,
+        read_response_capped,
+        strip_html as _strip_html,
+        validate_public_http_url as _validate_public_http_url_with_ips,
+    )
+else:
+    from _common import (  # type: ignore[no-redef]
+        DEFAULT_HTML_HEADERS as DEFAULT_HEADERS,
+        REQUEST_TIMEOUT_SECONDS,
+        collapse_ws as _collapse_ws,
+        extract_salary as _extract_salary,
+        is_disallowed_ip as _is_disallowed_ip,
+        make_pinned_http_session,
+        normalize_iso_utc as _normalize_iso_utc,
+        normalize_work_mode as _infer_work_mode,
+        read_response_capped,
+        strip_html as _strip_html,
+        validate_public_http_url as _validate_public_http_url_with_ips,
+    )
+
 MIN_DESCRIPTION_CHARS = 80
 MAX_REDIRECTS = 5
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
-DEFAULT_HEADERS = {
-    "User-Agent": USER_AGENT,
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-}
-
-_SALARY_FALLBACK_RE = re.compile(
-    r"\$\s?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:\s*[-–—to]+\s*\$?\s*\d{1,3}(?:,\d{3})+(?:\.\d+)?)?"
-    r"(?:\s*(?:/\s*(?:yr|year|hr|hour)|per\s+(?:year|hour)|annually|hourly))?"
-    r"|\$\s?\d{2,3}\s*[kK](?:\s*[-–—to]+\s*\$?\s*\d{2,3}\s*[kK])?"
-    r"(?:\s*(?:/\s*(?:yr|year)|per\s+year|annually))?"
-    r"|\$\s?\d{2,3}(?:\.\d{2})?\s*(?:/\s*(?:hr|hour)|per\s+hour)",
-    re.IGNORECASE,
-)
-
-_DESC_HYBRID_RE = re.compile(
-    r"(?i)\b(?:hybrid\s+(?:work|role|position|schedule|model|environment)|"
-    r"(?:work|role|position)\s+is\s+hybrid|"
-    r"[1-4]\s+days?\s+(?:a\s+week\s+|per\s+week\s+)?in[\s-]office)\b"
-)
-_DESC_REMOTE_RE = re.compile(
-    r"(?i)\b(?:(?:fully|100%|completely)\s+remote|remote[- ]first|"
-    r"work\s+from\s+home|remote\s+(?:role|position|work|opportunity))\b"
-)
-_DESC_ONSITE_RE = re.compile(
-    r"(?i)\b(?:(?:fully|100%)\s+on-?site|on-?site\s+(?:role|position|work|required|only)|"
-    r"in-?office\s+(?:role|position|work|required|only|5\s+days))\b"
-)
-
-
-def _collapse_ws(text: Optional[str]) -> str:
-    if not text:
-        return ""
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _strip_html(raw: Any) -> str:
-    if raw is None:
-        return ""
-    text = html.unescape(str(raw))
-    if not text.strip():
-        return ""
-    if "<" in text and ">" in text:
-        if BeautifulSoup is not None:
-            text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
-        else:
-            text = re.sub(r"<[^>]+>", " ", text)
-    return _collapse_ws(text)
-
-
-def _normalize_iso_utc(value: Any) -> Optional[str]:
-    if value is None or isinstance(value, bool):
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if len(text) == 10 and text[4:5] == "-" and text[7:8] == "-":
-        return f"{text}T00:00:00Z"
-    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _extract_salary(text: str) -> Optional[str]:
-    if not text:
-        return None
-    match = _SALARY_FALLBACK_RE.search(text)
-    return _collapse_ws(match.group(0)) if match else None
-
-
-def _infer_work_mode(
-    primary: Optional[str] = None,
-    *,
-    location_text: Optional[str] = None,
-    title: Optional[str] = None,
-    description: Optional[str] = None,
-) -> str:
-    direct = _collapse_ws(primary).lower()
-    if direct:
-        if "hybrid" in direct:
-            return "Hybrid"
-        if "remote" in direct or "telecommute" in direct or "work from home" in direct:
-            return "Remote"
-        if any(tok in direct for tok in ("onsite", "on-site", "on site", "in-office", "in office")):
-            return "Onsite"
-
-    loc_title = f"{_collapse_ws(location_text)} {_collapse_ws(title)}".lower()
-    if "hybrid" in loc_title:
-        return "Hybrid"
-    if "remote" in loc_title or "work from home" in loc_title or "wfh" in loc_title:
-        return "Remote"
-    if any(tok in loc_title for tok in ("onsite", "on-site", "on site", "in-office", "in office")):
-        return "Onsite"
-
-    desc = _collapse_ws(description)
-    if desc:
-        if _DESC_HYBRID_RE.search(desc):
-            return "Hybrid"
-        if _DESC_REMOTE_RE.search(desc):
-            return "Remote"
-        if _DESC_ONSITE_RE.search(desc):
-            return "Onsite"
-    return "Unknown"
-
-
-def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return (
-        ip.is_loopback
-        or ip.is_private
-        or ip.is_link_local
-        or ip.is_unspecified
-        or ip.is_multicast
-        or ip.is_reserved
-    )
+MAX_MANUAL_FETCH_BYTES = 2 * 1024 * 1024
 
 
 def _validate_public_http_url(url: str, *, resolve_dns: bool = True) -> str:
     """Validate that ``url`` is an http/https URL pointing to a public host (SSRF guard)."""
-    raw = (url or "").strip()
-    if not raw:
-        raise ValueError("URL must not be empty.")
-
-    parsed = urlparse(raw)
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in {"http", "https"}:
-        raise ValueError("URL must start with http:// or https://.")
-
-    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not hostname:
-        raise ValueError("URL must include a valid hostname.")
-
-    if (
-        hostname == "localhost"
-        or hostname.endswith(".localhost")
-        or hostname.endswith(".local")
-        or hostname.endswith(".internal")
-    ):
-        raise ValueError(f"Access to internal or local host '{hostname}' is not allowed.")
-
-    try:
-        literal_ip = ipaddress.ip_address(hostname)
-    except ValueError:
-        literal_ip = None
-
-    if literal_ip is not None:
-        if _is_disallowed_ip(literal_ip):
-            raise ValueError(f"Access to non-public IP address '{hostname}' is not allowed.")
-        return raw
-
-    if resolve_dns:
-        port = parsed.port or (443 if scheme == "https" else 80)
-        try:
-            infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
-        except socket.gaierror as exc:
-            raise ValueError(f"Could not resolve hostname '{hostname}': {exc}") from exc
-
-        if not infos:
-            raise ValueError(f"Could not resolve hostname '{hostname}'.")
-
-        for info in infos:
-            sockaddr = info[4]
-            if not sockaddr:
-                continue
-            addr_str = str(sockaddr[0]).split("%", 1)[0]
-            try:
-                resolved_ip = ipaddress.ip_address(addr_str)
-            except ValueError:
-                continue
-            if _is_disallowed_ip(resolved_ip):
-                raise ValueError(
-                    f"Hostname '{hostname}' resolves to a non-public IP address ({addr_str})."
-                )
-
-    return raw
+    canonical, _ips = _validate_public_http_url_with_ips(url, resolve_dns=resolve_dns)
+    return canonical
 
 
 def _is_job_posting_type(raw_type: Any) -> bool:
@@ -449,51 +298,76 @@ def fetch_job_from_url(
     the page cannot be fetched or yields insufficient description text.
     """
     resolve_dns = session is None
-    safe_url = _validate_public_http_url(url, resolve_dns=resolve_dns)
+    safe_url, approved_ips = _validate_public_http_url_with_ips(url, resolve_dns=resolve_dns)
 
     if requests is None and session is None:
         raise RuntimeError(
             "The 'requests' package is not installed. Please paste the job description manually."
         )
 
-    http_client = session if session is not None else requests
+    body_text = ""
+    final_url = safe_url
     try:
         if session is not None:
-            response = http_client.get(safe_url, headers=DEFAULT_HEADERS, timeout=timeout)
+            response = session.get(safe_url, headers=DEFAULT_HEADERS, timeout=timeout)
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"The job page returned HTTP {response.status_code} and may block automated access. "
+                    "Please paste the job description manually."
+                )
+            final_url = str(getattr(response, "url", None) or safe_url)
+            body_text = getattr(response, "text", "") or ""
         else:
             current_url = safe_url
+            current_ips = approved_ips
             response = None
             for _ in range(MAX_REDIRECTS + 1):
-                response = http_client.get(
-                    current_url,
-                    headers=DEFAULT_HEADERS,
-                    timeout=timeout,
-                    allow_redirects=False,
-                )
-                if response.status_code in {301, 302, 303, 307, 308}:
-                    location_hdr = response.headers.get("Location")
-                    if not location_hdr:
-                        break
-                    next_url = urljoin(current_url, location_hdr)
-                    current_url = _validate_public_http_url(next_url, resolve_dns=True)
-                    continue
-                break
-            assert response is not None
-    except ValueError:
+                parsed_cur = urlparse(current_url)
+                host_cur = (parsed_cur.hostname or "").strip().lower().rstrip(".")
+                pinned_ip = current_ips[0] if current_ips else None
+                pinned_sess = make_pinned_http_session(host_cur, pinned_ip)
+                try:
+                    response = pinned_sess.get(
+                        current_url,
+                        headers=DEFAULT_HEADERS,
+                        timeout=timeout,
+                        allow_redirects=False,
+                        stream=True,
+                    )
+                    if response.status_code in {301, 302, 303, 307, 308}:
+                        location_hdr = response.headers.get("Location")
+                        response.close()
+                        if not location_hdr:
+                            break
+                        next_url = urljoin(current_url, location_hdr)
+                        current_url, current_ips = _validate_public_http_url_with_ips(
+                            next_url, resolve_dns=True
+                        )
+                        continue
+                    if response.status_code != 200:
+                        status_code = response.status_code
+                        response.close()
+                        raise RuntimeError(
+                            f"The job page returned HTTP {status_code} and may block automated access. "
+                            "Please paste the job description manually."
+                        )
+                    final_url = str(getattr(response, "url", None) or current_url)
+                    body_text = read_response_capped(response, MAX_MANUAL_FETCH_BYTES)
+                    response.close()
+                    break
+                finally:
+                    if pinned_sess is not None:
+                        pinned_sess.close()
+            if response is None:
+                raise RuntimeError("Could not fetch job posting URL. Please paste it manually.")
+    except (ValueError, RuntimeError):
         raise
     except Exception as exc:
         raise RuntimeError(
             f"Could not fetch job posting URL ({exc}). Please paste the job description manually."
         ) from exc
 
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"The job page returned HTTP {response.status_code} and may block automated access. "
-            "Please paste the job description manually."
-        )
-
-    final_url = str(getattr(response, "url", None) or safe_url)
-    parsed = parse_job_html(getattr(response, "text", "") or "", final_url)
+    parsed = parse_job_html(body_text, final_url)
     non_ws_len = len(re.sub(r"\s+", "", parsed.get("description") or ""))
     if non_ws_len < MIN_DESCRIPTION_CHARS:
         raise RuntimeError(
@@ -516,70 +390,9 @@ def score_single_job(
         import scrape_and_score as sas  # type: ignore[no-redef]
 
     sas._load_environment()
-    provider = (os.getenv("LLM_PROVIDER") or sas.DEFAULT_LLM_PROVIDER).strip().lower()
-    if provider not in sas.VALID_LLM_PROVIDERS:
-        raise RuntimeError(
-            f"Unsupported LLM_PROVIDER={provider!r}. Choose one of: {', '.join(sas.VALID_LLM_PROVIDERS)}"
-        )
-
-    base_url, model, api_key = sas.resolve_llm_settings(provider)
-
-    try:
-        if provider == "ollama":
-            try:
-                num_ctx = max(4096, int(os.getenv("LOCAL_LLM_CTX", str(sas.DEFAULT_LOCAL_LLM_CTX))))
-            except ValueError:
-                num_ctx = sas.DEFAULT_LOCAL_LLM_CTX
-            think = (os.getenv("LOCAL_LLM_THINK") or "false").strip().lower() in {
-                "1",
-                "true",
-                "yes",
-            }
-            return sas.score_job_with_ollama(
-                job=job,
-                location=location,
-                config=config,
-                resume_text=resume_text,
-                base_url=base_url,
-                model=model,
-                num_ctx=num_ctx,
-                think=think,
-            )
-
-        if provider == "openai":
-            return sas.score_job_with_openai_compat(
-                job=job,
-                location=location,
-                config=config,
-                resume_text=resume_text,
-                base_url=base_url,
-                model=model,
-                api_key=api_key,
-            )
-
-        if sas.genai is None:
-            raise RuntimeError(
-                "google-genai is not installed. Install worker dependencies with: "
-                "pip install -r worker/requirements.txt"
-            )
-        gemini_api_key = sas._resolve_gemini_api_key()
-        client = sas.genai.Client(api_key=gemini_api_key)
-        gemini_model = (
-            os.getenv("GEMINI_MODEL") or sas.DEFAULT_GEMINI_MODEL
-        ).strip() or sas.DEFAULT_GEMINI_MODEL
-        raw_fallbacks = os.getenv("GEMINI_FALLBACK_MODELS")
-        fallbacks = sas._parse_csv_list(raw_fallbacks) if raw_fallbacks is not None else None
-        model_chain = sas.build_model_chain(gemini_model, fallbacks)
-        score_result, _model_used = sas.score_job_with_fallback(
-            job=job,
-            location=location,
-            config=config,
-            resume_text=resume_text,
-            client=client,
-            models=model_chain,
-        )
-        return score_result
-    except RuntimeError:
-        raise
-    except Exception as exc:
-        raise RuntimeError(f"LLM scoring failed ({provider}): {exc}") from exc
+    return sas.score_job_with_provider(
+        job=job,
+        location=location,
+        config=config,
+        resume_text=resume_text,
+    )

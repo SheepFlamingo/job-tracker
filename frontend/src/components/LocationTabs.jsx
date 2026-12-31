@@ -49,10 +49,12 @@ export default function LocationTabs({
     <div className="border-b border-zinc-800/80 bg-zinc-950">
       {/* Main Sub-Sheet Tab Strip */}
       <div className="flex items-center justify-between gap-3 px-4 lg:px-6 overflow-x-auto">
-        <div className="flex items-center gap-1 py-2 min-w-max">
+        <div className="flex items-center gap-1 py-2 min-w-max" role="tablist" aria-label="Job tracker views">
           {/* All Locations Tab */}
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === 'all'}
             onClick={() => onSelectTab('all')}
             className={`inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-all cursor-pointer ${
               activeTab === 'all'
@@ -80,51 +82,49 @@ export default function LocationTabs({
             return (
               <div
                 key={loc.id}
-                role="tab"
-                tabIndex={0}
-                aria-selected={isSelected}
-                onClick={() => {
-                  setConfirmDeleteId(null);
-                  onSelectTab(loc.id);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    setConfirmDeleteId(null);
-                    onSelectTab(loc.id);
-                  }
-                }}
-                className={`group inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all cursor-pointer select-none ${
+                className={`group inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition-all select-none ${
                   isSelected
                     ? 'bg-zinc-800/95 text-zinc-100 shadow-sm ring-1 ring-zinc-700'
                     : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
                 } ${!loc.enabled ? 'opacity-70' : ''}`}
               >
-                <MapPin
-                  className={`h-3.5 w-3.5 shrink-0 ${
-                    loc.enabled ? 'text-sky-400' : 'text-zinc-600'
-                  }`}
-                />
-                <span className={!loc.enabled ? 'line-through decoration-zinc-600' : ''}>
-                  {loc.name}
-                </span>
-
-                {/* Inbox count badge */}
-                <span
-                  title={`${loc.inbox_count} Inbox job(s)`}
-                  className={`rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums ${
-                    isSelected
-                      ? 'bg-sky-500/20 text-sky-300'
-                      : 'bg-zinc-800/90 text-zinc-400'
-                  }`}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => {
+                    setConfirmDeleteId(null);
+                    onSelectTab(loc.id);
+                  }}
+                  className="inline-flex items-center gap-2 py-0.5 cursor-pointer"
                 >
-                  {loc.inbox_count ?? 0}
-                </span>
+                  <MapPin
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      loc.enabled ? 'text-sky-400' : 'text-zinc-400'
+                    }`}
+                  />
+                  <span className={!loc.enabled ? 'line-through decoration-zinc-500' : ''}>
+                    {loc.name}
+                  </span>
 
-                {/* One-click Active / Paused toggle */}
+                  {/* Inbox count badge */}
+                  <span
+                    title={`${loc.inbox_count} Inbox job(s)`}
+                    className={`rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums ${
+                      isSelected
+                        ? 'bg-sky-500/20 text-sky-300'
+                        : 'bg-zinc-800/90 text-zinc-400'
+                    }`}
+                  >
+                    {loc.inbox_count ?? 0}
+                  </span>
+                </button>
+
+                {/* One-click Active / Paused toggle (sibling button, not nested inside role="tab") */}
                 <button
                   type="button"
                   disabled={isToggling}
+                  aria-label={`${loc.enabled ? 'Pause' : 'Enable'} scraping for ${loc.name}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     onToggleEnabled(loc);
@@ -137,12 +137,12 @@ export default function LocationTabs({
                   className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold tracking-wide transition-colors cursor-pointer ${
                     loc.enabled
                       ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
-                      : 'border-zinc-700 bg-zinc-900 text-zinc-500 hover:border-zinc-600 hover:text-zinc-300'
+                      : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'
                   } ${isToggling ? 'opacity-50' : ''}`}
                 >
                   <span
                     className={`h-1.5 w-1.5 rounded-full ${
-                      loc.enabled ? 'bg-emerald-400' : 'bg-zinc-500'
+                      loc.enabled ? 'bg-emerald-400' : 'bg-zinc-400'
                     }`}
                   />
                   <span>{loc.enabled ? 'Active' : 'Paused'}</span>

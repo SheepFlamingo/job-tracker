@@ -21,17 +21,34 @@ try:
 except ImportError:  # pragma: no cover
     BeautifulSoup = None  # type: ignore[assignment]
 
-REQUEST_TIMEOUT_SECONDS = 10
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
-DEFAULT_HEADERS = {
-    "User-Agent": USER_AGENT,
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "en-US,en;q=0.9",
-}
+if __package__:
+    from ._common import (
+        DEFAULT_JSON_HEADERS as DEFAULT_HEADERS,
+        REQUEST_TIMEOUT_SECONDS,
+        build_role_specs,
+        collapse_ws as _collapse_ws,
+        extract_salary as _extract_salary,
+        format_salary_range,
+        is_http_url,
+        normalize_iso_utc as _normalize_iso_utc,
+        normalize_work_mode as _infer_work_mode,
+        role_matches_title as _role_matches_title,
+        strip_html as _strip_html,
+    )
+else:
+    from _common import (  # type: ignore[no-redef]
+        DEFAULT_JSON_HEADERS as DEFAULT_HEADERS,
+        REQUEST_TIMEOUT_SECONDS,
+        build_role_specs,
+        collapse_ws as _collapse_ws,
+        extract_salary as _extract_salary,
+        format_salary_range,
+        is_http_url,
+        normalize_iso_utc as _normalize_iso_utc,
+        normalize_work_mode as _infer_work_mode,
+        role_matches_title as _role_matches_title,
+        strip_html as _strip_html,
+    )
 
 _PROVIDER_HOST_MAP: dict[str, str] = {
     "boards.greenhouse.io": "greenhouse",
@@ -50,33 +67,6 @@ _SMARTRECRUITERS_SECTION_KEYS = (
     "additionalInformation",
 )
 _VALID_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
-_ROLE_STOPWORDS = frozenset(
-    {"of", "and", "the", "in", "for", "a", "an", "to", "with", "at", "on", "or"}
-)
-
-_SALARY_FALLBACK_RE = re.compile(
-    r"\$\s?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:\s*[-–—to]+\s*\$?\s*\d{1,3}(?:,\d{3})+(?:\.\d+)?)?"
-    r"(?:\s*(?:/\s*(?:yr|year|hr|hour)|per\s+(?:year|hour)|annually|hourly))?"
-    r"|\$\s?\d{2,3}\s*[kK](?:\s*[-–—to]+\s*\$?\s*\d{2,3}\s*[kK])?"
-    r"(?:\s*(?:/\s*(?:yr|year)|per\s+year|annually))?"
-    r"|\$\s?\d{2,3}(?:\.\d{2})?\s*(?:/\s*(?:hr|hour)|per\s+hour)",
-    re.IGNORECASE,
-)
-
-_DESC_HYBRID_RE = re.compile(
-    r"(?i)\b(?:hybrid\s+(?:work|role|position|schedule|model|environment)|"
-    r"(?:work|role|position)\s+is\s+hybrid|"
-    r"[1-4]\s+days?\s+(?:a\s+week\s+|per\s+week\s+)?in[\s-]office)\b"
-)
-_DESC_REMOTE_RE = re.compile(
-    r"(?i)\b(?:(?:fully|100%|completely)\s+remote|remote[- ]first|"
-    r"work\s+from\s+home|remote\s+(?:role|position|work|opportunity))\b"
-)
-_DESC_ONSITE_RE = re.compile(
-    r"(?i)\b(?:(?:fully|100%)\s+on-?site|on-?site\s+(?:role|position|work|required|only)|"
-    r"in-?office\s+(?:role|position|work|required|only|5\s+days))\b"
-)
 
 _US_STATES: dict[str, str] = {
     "al": "alabama",
@@ -134,24 +124,22 @@ _US_STATES: dict[str, str] = {
 _STATE_NAME_TO_CODE: dict[str, str] = {name: code for code, name in _US_STATES.items()}
 
 
-def _collapse_ws(text: Optional[str]) -> str:
-    if not text:
-        return ""
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _strip_html(raw: Any) -> str:
-    if raw is None:
-        return ""
-    text = html.unescape(str(raw))
-    if not text.strip():
-        return ""
-    if "<" in text and ">" in text:
-        if BeautifulSoup is not None:
-            text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
-        else:
-            text = re.sub(r"<[^>]+>", " ", text)
-    return _collapse_ws(text)
+def _is_allowed_smartrecruiters_detail_url(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw or "\\" in raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
+    return (
+        (parsed.scheme or "").lower() == "https"
+        and (parsed.hostname or "").lower() == "api.smartrecruiters.com"
+        and parsed.username is None
+        and parsed.password is None
+        and parsed.port in (None, 443)
+        and (parsed.path or "").startswith("/v1/companies/")
+    )
 
 
 def _slug_to_company(slug: str) -> str:
@@ -159,150 +147,15 @@ def _slug_to_company(slug: str) -> str:
     return cleaned.title() if cleaned else "Unknown Company"
 
 
-def _normalize_iso_utc(value: Any) -> Optional[str]:
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        if math.isnan(value) or math.isinf(value) or value <= 0:
-            return None
-        ts_sec = value / 1000.0 if abs(value) >= 1e11 else float(value)
-        try:
-            dt = datetime.fromtimestamp(ts_sec, tz=timezone.utc)
-            return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        except (OSError, OverflowError, ValueError):
-            return None
-
-    text = str(value).strip()
-    if not text:
-        return None
-    if len(text) == 10 and text[4:5] == "-" and text[7:8] == "-":
-        return f"{text}T00:00:00Z"
-    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _infer_work_mode(
-    primary: Optional[str] = None,
-    *,
-    is_remote: Any = None,
-    location_text: Optional[str] = None,
-    title: Optional[str] = None,
-    description: Optional[str] = None,
-) -> str:
-    direct = _collapse_ws(primary).lower()
-    if direct:
-        if "hybrid" in direct:
-            return "Hybrid"
-        if "remote" in direct or "work from home" in direct or "wfh" in direct:
-            return "Remote"
-        if any(
-            tok in direct
-            for tok in (
-                "onsite",
-                "on-site",
-                "on site",
-                "in-office",
-                "in office",
-                "in-person",
-                "in person",
-            )
-        ):
-            return "Onsite"
-
-    loc_title = f"{_collapse_ws(location_text)} {_collapse_ws(title)}".lower()
-    if "hybrid" in loc_title:
-        return "Hybrid"
-
-    if is_remote is True or (
-        isinstance(is_remote, str) and is_remote.strip().lower() in {"true", "1", "yes"}
-    ):
-        return "Remote"
-
-    if "remote" in loc_title or "work from home" in loc_title or "wfh" in loc_title:
-        return "Remote"
-    if any(
-        tok in loc_title
-        for tok in (
-            "onsite",
-            "on-site",
-            "on site",
-            "in-office",
-            "in office",
-            "in-person",
-            "in person",
-        )
-    ):
-        return "Onsite"
-
-    desc = _collapse_ws(description)
-    if desc:
-        if _DESC_HYBRID_RE.search(desc):
-            return "Hybrid"
-        if _DESC_REMOTE_RE.search(desc):
-            return "Remote"
-        if _DESC_ONSITE_RE.search(desc):
-            return "Onsite"
-
-    return "Unknown"
-
-
-def _extract_salary(text: str) -> Optional[str]:
-    if not text:
-        return None
-    match = _SALARY_FALLBACK_RE.search(text)
-    return _collapse_ws(match.group(0)) if match else None
-
-
-def _format_num(value: Any) -> str:
-    num = float(value)
-    if num.is_integer():
-        return f"{int(num):,}"
-    return f"{num:,.2f}"
-
-
 def _format_lever_salary(salary_range: Any) -> Optional[str]:
     if not isinstance(salary_range, dict):
         return None
-    min_val = salary_range.get("min")
-    max_val = salary_range.get("max")
-    has_min = min_val is not None and not isinstance(min_val, bool)
-    has_max = max_val is not None and not isinstance(max_val, bool)
-    if not has_min and not has_max:
-        return None
-
-    currency = str(salary_range.get("currency") or "USD").strip().upper()
-    prefix = "$" if currency in {"", "USD"} else f"{currency} "
-    try:
-        if has_min and has_max:
-            amount = f"{prefix}{_format_num(min_val)} - {prefix}{_format_num(max_val)}"
-        elif has_min:
-            amount = f"{prefix}{_format_num(min_val)}"
-        else:
-            amount = f"{prefix}{_format_num(max_val)}"
-    except (TypeError, ValueError):
-        return None
-
-    interval = str(salary_range.get("interval") or "").strip().lower()
-    suffix = ""
-    if "hour" in interval:
-        suffix = "/hr"
-    elif "year" in interval or "annual" in interval:
-        suffix = "/yr"
-    elif "month" in interval:
-        suffix = "/mo"
-    elif "week" in interval:
-        suffix = "/wk"
-    elif "day" in interval:
-        suffix = "/day"
-    return f"{amount}{suffix}"
+    return format_salary_range(
+        salary_range.get("min"),
+        salary_range.get("max"),
+        currency=salary_range.get("currency") or "USD",
+        interval=salary_range.get("interval") or "",
+    )
 
 
 def _join_unique_locations(*parts: Any) -> str:
@@ -372,7 +225,7 @@ def parse_greenhouse_response(payload: Any, company_slug: str) -> list[dict[str,
             continue
         title = _collapse_ws(str(item.get("title") or ""))
         url = str(item.get("absolute_url") or "").strip()
-        if not title or not url:
+        if not title or not url or not is_http_url(url):
             continue
 
         company = _collapse_ws(str(item.get("company_name") or "")) or default_company
@@ -419,7 +272,7 @@ def parse_lever_response(payload: Any, company_slug: str) -> list[dict[str, Any]
             continue
         title = _collapse_ws(str(item.get("text") or ""))
         url = str(item.get("hostedUrl") or item.get("applyUrl") or "").strip()
-        if not title or not url:
+        if not title or not url or not is_http_url(url):
             continue
 
         company = _collapse_ws(str(item.get("company") or "")) or default_company
@@ -495,7 +348,7 @@ def parse_ashby_response(payload: Any, company_slug: str) -> list[dict[str, Any]
             continue
         title = _collapse_ws(str(item.get("title") or ""))
         url = str(item.get("jobUrl") or item.get("applyUrl") or "").strip()
-        if not title or not url:
+        if not title or not url or not is_http_url(url):
             continue
 
         company = (
@@ -568,7 +421,7 @@ def parse_smartrecruiters_response(payload: Any, company_slug: str) -> list[dict
         url = posting_url or (
             f"https://jobs.smartrecruiters.com/{comp_ident}/{posting_id}" if posting_id else ""
         )
-        if not title or not url:
+        if not title or not url or not is_http_url(url):
             continue
 
         posted_at = _normalize_iso_utc(item.get("releasedDate"))
@@ -689,22 +542,6 @@ def fetch_company_board(
         return [], [f"ATS ({prov}:{clean_slug}) fetch failed for {url}: {exc}"]
 
 
-def _role_matches_title(title: str, role_specs: list[tuple[str, list[str]]]) -> bool:
-    if not role_specs:
-        return True
-    title_lower = (title or "").lower()
-    title_tokens = set(_TOKEN_RE.findall(title_lower))
-    for phrase_lower, significant_tokens in role_specs:
-        if phrase_lower and phrase_lower in title_lower:
-            return True
-        if significant_tokens:
-            needed = max(1, math.ceil(len(significant_tokens) / 2))
-            matched = sum(1 for tok in significant_tokens if tok in title_tokens)
-            if matched >= needed:
-                return True
-    return False
-
-
 def _location_matches(
     job: dict[str, Any],
     *,
@@ -753,16 +590,7 @@ def filter_ats_jobs_for_location(
     if not jobs:
         return []
 
-    role_specs: list[tuple[str, list[str]]] = []
-    for role in target_roles or []:
-        cleaned = _collapse_ws(str(role))
-        if not cleaned:
-            continue
-        all_tokens = _TOKEN_RE.findall(cleaned.lower())
-        sig_tokens = list(dict.fromkeys(tok for tok in all_tokens if tok not in _ROLE_STOPWORDS))
-        if not sig_tokens:
-            sig_tokens = list(dict.fromkeys(all_tokens))
-        role_specs.append((cleaned.lower(), sig_tokens))
+    role_specs = build_role_specs(target_roles)
 
     loc_name = _collapse_ws(str((location or {}).get("name") or ""))
     search_terms = [
@@ -905,11 +733,20 @@ def scrape_company_watchlists(
                         "ATS (smartrecruiters) detail fetch skipped: 'requests' package is not installed."
                     )
                     break
+                if not _is_allowed_smartrecruiters_detail_url(detail_ref):
+                    warnings.append(
+                        f"ATS (smartrecruiters) skipped disallowed detail URL: {detail_ref}"
+                    )
+                    active_cache[detail_cache_key] = ("", None, None)
+                    continue
                 if detail_fetches_made > 0 and session is None:
                     time.sleep(random.uniform(0.3, 0.6))
                 detail_fetches_made += 1
                 try:
-                    resp = http_client.get(detail_ref, headers=DEFAULT_HEADERS, timeout=timeout)
+                    req_kwargs: dict[str, Any] = {"headers": DEFAULT_HEADERS, "timeout": timeout}
+                    if session is None:
+                        req_kwargs["allow_redirects"] = False
+                    resp = http_client.get(detail_ref, **req_kwargs)
                     if resp.status_code != 200:
                         warnings.append(
                             f"ATS (smartrecruiters) detail HTTP {resp.status_code} for {detail_ref}"
@@ -928,7 +765,7 @@ def scrape_company_watchlists(
             desc, posting_url, extracted_salary = detail_data
             if desc:
                 job["description"] = desc
-            if posting_url:
+            if posting_url and is_http_url(posting_url):
                 job["url"] = posting_url
             if extracted_salary:
                 job["extracted_salary"] = extracted_salary

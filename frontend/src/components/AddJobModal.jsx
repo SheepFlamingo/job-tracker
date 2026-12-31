@@ -110,6 +110,9 @@ export default function AddJobModal({
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-job-modal-title"
         className="w-full max-w-xl rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
@@ -120,10 +123,10 @@ export default function AddJobModal({
               <PlusCircle className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-zinc-100">
+              <h2 id="add-job-modal-title" className="text-sm font-semibold text-zinc-100">
                 Add Job Manually
               </h2>
-              <p className="text-xs text-zinc-500">
+              <p className="text-xs text-zinc-400">
                 Paste a link or description to score with AI and add to Inbox.
               </p>
             </div>

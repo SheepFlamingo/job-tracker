@@ -53,9 +53,15 @@ export function JobCardContent({
   return (
     <article
       ref={setNodeRef}
-      {...(selectable ? {} : dragAttributes)}
+      {...(selectable ? { role: 'checkbox', tabIndex: 0, 'aria-checked': selected } : dragAttributes)}
       {...(selectable ? {} : dragListeners)}
       onClick={handleCardClick}
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          handleCardClick();
+        }
+      }}
       data-job-id={job.id}
       data-aging={aging ? 'true' : 'false'}
       data-followup={followup ? 'true' : 'false'}
@@ -204,7 +210,7 @@ export function JobCardContent({
   );
 }
 
-export default function JobCard({
+function JobCard({
   job,
   onSelect,
   onIgnore,
@@ -235,3 +241,5 @@ export default function JobCard({
     />
   );
 }
+
+export default React.memo(JobCard);

@@ -35,7 +35,7 @@ from worker.ats_scraper import (  # noqa: E402
     parse_watchlist_entry,
     scrape_company_watchlists,
 )
-from worker.builtin_scraper import parse_relative_posted_at, scrape_builtin  # noqa: E402
+from worker.builtin_scraper import fetch_builtin_job_detail, parse_relative_posted_at, scrape_builtin  # noqa: E402
 from worker.manual_intake import (  # noqa: E402
     _validate_public_http_url,
     fetch_job_from_url,
@@ -50,19 +50,24 @@ from worker.remotive_scraper import (  # noqa: E402
 from worker.usajobs_scraper import parse_usajobs_response, scrape_usajobs  # noqa: E402
 from worker.scrape_and_score import (  # noqa: E402
     JobScoreResult,
+    _enrich_score_from_job,
     _rewrite_localhost_for_docker,
     build_model_chain,
     build_scoring_prompts,
     compute_fingerprint,
     enforce_score_gates,
     is_fatal_gemini_auth_error,
+    is_proxy_error,
     is_rate_limit_or_block_error,
     is_retryable_gemini_model_error,
     is_within_lookback,
+    mask_proxy_credentials,
+    normalize_proxies,
     parse_args,
     parse_max_yoe_from_range,
     resolve_enabled_sources,
     resolve_llm_settings,
+    resolve_proxy_sites,
     run_worker,
     score_job_with_fallback,
     score_job_with_ollama,
@@ -423,6 +428,91 @@ def test_stage2_enforce_score_gates():
     enforced_clr = enforce_score_gates(clearance_fail, 82)
     assert enforced_clr.should_add is False
     assert enforced_clr.rejection_reason == "clearance_mismatch"
+
+    # Hard gate location_mismatch forces should_add=False without clamping score
+    loc_fail = base.model_copy(
+        update={"confidence_score": 92, "should_add": True, "rejection_reason": "location_mismatch"}
+    )
+    enforced_loc = enforce_score_gates(loc_fail, 82)
+    assert enforced_loc.should_add is False
+    assert enforced_loc.rejection_reason == "location_mismatch"
+    assert enforced_loc.confidence_score == 92
+
+    # Contradictory below_threshold with score >= threshold preserves reject and clamps score to threshold - 1
+    contra_rej_false = base.model_copy(
+        update={"confidence_score": 85, "should_add": False, "rejection_reason": "below_threshold"}
+    )
+    enforced_cf = enforce_score_gates(contra_rej_false, 82)
+    assert enforced_cf.should_add is False
+    assert enforced_cf.rejection_reason == "below_threshold"
+    assert enforced_cf.confidence_score == 81
+
+    contra_rej_true = base.model_copy(
+        update={"confidence_score": 85, "should_add": True, "rejection_reason": "below_threshold"}
+    )
+    enforced_ct = enforce_score_gates(contra_rej_true, 82)
+    assert enforced_ct.should_add is False
+    assert enforced_ct.rejection_reason == "below_threshold"
+    assert enforced_ct.confidence_score == 81
+
+    # Fail closed: passing score >= threshold with explicit should_add=False MUST stay rejected
+    # and clamp score below threshold so score and rejection reason never contradict.
+    omitted_add = base.model_copy(
+        update={"confidence_score": 85, "should_add": False, "rejection_reason": "none"}
+    )
+    enforced_oa = enforce_score_gates(omitted_add, 82)
+    assert enforced_oa.should_add is False
+    assert enforced_oa.rejection_reason == "below_threshold"
+    assert enforced_oa.confidence_score == 81
+
+    # Threshold 0 fail-closed edge case clamps to 0
+    zero_thresh = base.model_copy(
+        update={"confidence_score": 10, "should_add": False, "rejection_reason": "none"}
+    )
+    enforced_zero = enforce_score_gates(zero_thresh, 0)
+    assert enforced_zero.should_add is False
+    assert enforced_zero.rejection_reason == "below_threshold"
+    assert enforced_zero.confidence_score == 0
+
+    # Two-way job-only clearance_mentioned check prevents resume hallucinations
+    hallucinated = _enrich_score_from_job(
+        base.model_copy(update={"clearance_mentioned": True, "rejection_reason": "clearance_mismatch"}),
+        {"title": "Software Engineer", "description": "Build cloud APIs using Python and SQL."},
+    )
+    assert hallucinated.clearance_mentioned is False
+    assert hallucinated.rejection_reason == "none"
+
+    for false_positive_desc in (
+        "Manage Kubernetes Secret objects and OAuth client secret rotation.",
+        "Support FDA 510(k) clearance submissions and FSP reporting workflows.",
+    ):
+        cleared = _enrich_score_from_job(
+            base.model_copy(update={"clearance_mentioned": True}),
+            {"title": "Platform Engineer", "description": false_positive_desc},
+        )
+        assert cleared.clearance_mentioned is False
+
+    for real_clearance_desc in (
+        "Must be able to work in a SCIF.",
+        "Requires active TS SCI eligibility.",
+    ):
+        promoted = _enrich_score_from_job(
+            base.model_copy(update={"clearance_mentioned": False}),
+            {"title": "Systems Engineer", "description": real_clearance_desc},
+        )
+        assert promoted.clearance_mentioned is True
+
+    title_secret = _enrich_score_from_job(
+        base.model_copy(update={"clearance_mentioned": True}),
+        {"title": "Software Developer Jr. - Secret", "description": "Develop backend services."},
+    )
+    assert title_secret.clearance_mentioned is True
+
+    missed_clearance = _enrich_score_from_job(
+        base.model_copy(update={"clearance_mentioned": False}),
+        {"title": "Systems Engineer", "description": "Active Secret clearance required for this role."},
+    )
+    assert missed_clearance.clearance_mentioned is True
 
 
 # ---------------------------------------------------------------------------
@@ -2335,3 +2425,440 @@ def test_v12_followup_days_validation_and_bulk_status(client: TestClient):
             ("Ignored", "Archived"),
             ("Archived", "Inbox"),
         ]
+
+
+def test_proxy_normalization_docker_rewrite_masking_and_site_routing():
+    raw = [
+        "localhost",
+        "http://localhost",
+        "LOCALHOST",
+        "HTTP://LOCALHOST",
+        "http://127.0.0.1:8118",
+        "socks5h://localhost:9050",
+        "socks4a://[::1]:1080",
+        "http://[::1]:8118",
+        "http://user:secret@127.0.0.1:8888",
+        "localhost:8080",
+        "https://proxy.example.com:8443",
+        "  ",
+    ]
+    assert normalize_proxies(raw, in_docker=True) == [
+        "localhost",
+        "http://localhost",
+        "localhost",
+        "http://localhost",
+        "http://host.docker.internal:8118",
+        "socks5h://host.docker.internal:9050",
+        "socks4a://host.docker.internal:1080",
+        "http://host.docker.internal:8118",
+        "http://user:secret@host.docker.internal:8888",
+        "host.docker.internal:8080",
+        "https://proxy.example.com:8443",
+    ]
+    assert normalize_proxies(raw, in_docker=False) == [
+        "localhost",
+        "http://localhost",
+        "localhost",
+        "http://localhost",
+        "http://127.0.0.1:8118",
+        "socks5h://localhost:9050",
+        "socks4a://[::1]:1080",
+        "http://[::1]:8118",
+        "http://user:secret@127.0.0.1:8888",
+        "localhost:8080",
+        "https://proxy.example.com:8443",
+    ]
+
+    assert mask_proxy_credentials("http://alice:s3cr3t@proxy.example.com:8000") == (
+        "http://***:***@proxy.example.com:8000"
+    )
+    assert mask_proxy_credentials("socks5h://bob:pw99@127.0.0.1:9050 failed") == (
+        "socks5h://***:***@127.0.0.1:9050 failed"
+    )
+    assert mask_proxy_credentials("socks4a://u:p@proxy.example.com:1080 err") == (
+        "socks4a://***:***@proxy.example.com:1080 err"
+    )
+    assert mask_proxy_credentials("https://apikey@proxy.example.com:8443 err") == (
+        "https://***@proxy.example.com:8443 err"
+    )
+    assert mask_proxy_credentials("http://apikey:@proxy.example.com:8000 err") == (
+        "http://***:***@proxy.example.com:8000 err"
+    )
+    assert mask_proxy_credentials("http://user:p*ssword@proxy.example.com:8000") == (
+        "http://***:***@proxy.example.com:8000"
+    )
+    assert mask_proxy_credentials("http://user:p@ssword@proxy.example.com:8000") == (
+        "http://***:***@proxy.example.com:8000"
+    )
+    assert mask_proxy_credentials("http://proxy.example.com:8000/@alice") == (
+        "http://proxy.example.com:8000/@alice"
+    )
+    assert mask_proxy_credentials("bare bob:pw99@proxy.example.com:3128 err") == (
+        "bare ***:***@proxy.example.com:3128 err"
+    )
+    assert mask_proxy_credentials("bare ***:***@proxy.example.com:3128 err") == (
+        "bare ***:***@proxy.example.com:3128 err"
+    )
+    assert mask_proxy_credentials("HTTP 429 rate limited") == "HTTP 429 rate limited"
+
+    assert resolve_proxy_sites(None) == {"linkedin", "zip_recruiter"}
+    assert resolve_proxy_sites("") == {"linkedin", "zip_recruiter"}
+    assert resolve_proxy_sites(",") == {"linkedin", "zip_recruiter"}
+    assert resolve_proxy_sites("all") == {"linkedin", "indeed", "glassdoor", "zip_recruiter"}
+    assert resolve_proxy_sites("all", active_sites=["indeed", "google"]) == {"indeed", "google"}
+    assert resolve_proxy_sites("*") == {"linkedin", "indeed", "glassdoor", "zip_recruiter"}
+    assert resolve_proxy_sites("none") == set()
+    assert resolve_proxy_sites("LinkedIn, indeed ") == {"linkedin", "indeed"}
+
+    args = parse_args(["--proxy-sites", "linkedin,indeed", "--test-proxies"])
+    assert args.proxy_sites == "linkedin,indeed"
+    assert args.test_proxies is True
+
+    assert is_rate_limit_or_block_error("response status code 999") is True
+    assert is_rate_limit_or_block_error("HTTP 407 Proxy Authentication Required") is True
+    assert is_rate_limit_or_block_error("job id 999 failed") is False
+    assert is_rate_limit_or_block_error("found 407 results") is False
+    assert is_proxy_error("ProxyError: Tunnel connection failed: 407") is True
+    assert is_proxy_error("curl: (5) Could not resolve proxy") is True
+    assert is_proxy_error("SOCKS5Error: handshake failed") is True
+    assert is_proxy_error("Missing dependencies for SOCKS support.") is True
+    assert is_proxy_error("response status code 429") is False
+
+
+def test_builtin_days_since_updated_remote_slug_and_detail_jsonld():
+    requested_urls: list[str] = []
+
+    class FakeSearchResp:
+        status_code = 200
+        text = "<html><body></body></html>"
+
+    class FakeSearchSession:
+        def get(self, url, headers=None, timeout=10):
+            requested_urls.append(url)
+            return FakeSearchResp()
+
+    scrape_builtin(
+        "builtinchicago.org",
+        target_roles=["Data Analyst"],
+        location_name="Chicago",
+        hours=24,
+        session=FakeSearchSession(),
+    )
+    scrape_builtin(
+        "builtinchicago.org",
+        target_roles=["Data Analyst"],
+        location_name="Chicago",
+        hours=72,
+        session=FakeSearchSession(),
+    )
+    scrape_builtin(
+        "builtinchicago.org",
+        target_roles=["Data Analyst"],
+        location_name="Chicago",
+        hours=168,
+        session=FakeSearchSession(),
+    )
+    scrape_builtin(
+        "builtin.com/jobs/remote",
+        target_roles=["Software Engineer"],
+        location_name="Remote (US)",
+        session=FakeSearchSession(),
+    )
+    assert requested_urls == [
+        "https://builtinchicago.org/jobs?search=Data+Analyst&daysSinceUpdated=1",
+        "https://builtinchicago.org/jobs?search=Data+Analyst&daysSinceUpdated=3",
+        "https://builtinchicago.org/jobs?search=Data+Analyst&daysSinceUpdated=7",
+        "https://builtin.com/jobs/remote?search=Software+Engineer",
+    ]
+
+    detail_html = """
+    <html><head>
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "JobPosting",
+          "title": "Software Engineer",
+          "hiringOrganization": {"@type": "Organization", "name": "Example Corp"},
+          "description": "<p>Build backend APIs with Python and SQL.</p>",
+          "datePosted": "2026-12-30",
+          "baseSalary": {
+            "@type": "MonetaryAmount",
+            "currency": "USD",
+            "value": {"@type": "QuantitativeValue", "minValue": 90000, "maxValue": 120000}
+          }
+        }
+      ]
+    }
+    </script>
+    </head><body></body></html>
+    """
+
+    class FakeDetailSession:
+        def __init__(self, status_code: int = 200, text: str = detail_html, exc: Optional[Exception] = None):
+            self.status_code = status_code
+            self.text = text
+            self.exc = exc
+
+        def get(self, url, headers=None, timeout=10):
+            if self.exc is not None:
+                raise self.exc
+            resp = FakeSearchResp()
+            resp.status_code = self.status_code
+            resp.text = self.text
+            return resp
+
+    desc, posted_at, salary = fetch_builtin_job_detail(
+        "https://www.builtinchicago.org/job/software-engineer/12345",
+        session=FakeDetailSession(),
+    )
+    assert desc == "Build backend APIs with Python and SQL."
+    assert posted_at == "2026-12-30T00:00:00Z"
+    assert salary == "$90,000 - $120,000"
+
+    assert fetch_builtin_job_detail(
+        "https://www.builtinchicago.org/job/missing/999",
+        session=FakeDetailSession(status_code=404, text="Not found"),
+    ) == (None, None, None)
+    assert fetch_builtin_job_detail(
+        "https://www.builtinchicago.org/job/boom/999",
+        session=FakeDetailSession(exc=RuntimeError("network down")),
+    ) == (None, None, None)
+
+    # Reject non-Built-In slugs and URLs; preserve path casing and strip query/fragment
+    scrape_builtin(
+        "builtin.com/Jobs/Remote?foo=1#bar",
+        target_roles=["Software Engineer"],
+        location_name="Remote (US)",
+        hours=True,  # type: ignore[arg-type]
+        session=FakeSearchSession(),
+    )
+    assert requested_urls[-1] == "https://builtin.com/Jobs/Remote?search=Software+Engineer"
+
+    url_count_before = len(requested_urls)
+    assert scrape_builtin(
+        "https://evil.example.com/jobs",
+        target_roles=["Software Engineer"],
+        location_name="Remote (US)",
+        session=FakeSearchSession(),
+    ) == ([], [])
+    assert len(requested_urls) == url_count_before
+    assert fetch_builtin_job_detail(
+        "https://evil.example.com/job/fake/1",
+        session=FakeDetailSession(),
+    ) == (None, None, None)
+
+    # html.unescape + baseSalary unitText/currency/single-sided
+    rich_html = """
+    <html><head>
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "JobPosting",
+      "title": "Contract Data Engineer",
+      "hiringOrganization": {"@type": "Organization", "name": "Euro Corp"},
+      "description": "&lt;p&gt;Build &amp; scale data pipelines.&lt;/p&gt;",
+      "datePosted": "2026-12-30",
+      "baseSalary": {
+        "@type": "MonetaryAmount",
+        "currency": "EUR",
+        "value": {"@type": "QuantitativeValue", "minValue": 85, "unitText": "HOUR"}
+      }
+    }
+    </script>
+    </head><body></body></html>
+    """
+    desc2, posted2, salary2 = fetch_builtin_job_detail(
+        "https://www.builtinchicago.org/job/contract-data-engineer/54321",
+        session=FakeDetailSession(text=rich_html),
+    )
+    assert desc2 == "Build & scale data pipelines."
+    assert posted2 == "2026-12-30T00:00:00Z"
+    assert salary2 == "EUR 85/hr"
+
+
+def test_security_host_csrf_csv_upload_and_url_schemes(client: TestClient, isolated_env: Path):
+    from pydantic import ValidationError
+    from backend.main import _neutralize_csv_cell
+    from backend.models import JobBatchItem
+
+    # H2: Host header allowlist + CSRF Sec-Fetch-Site/Origin guard
+    assert client.get("/api/health", headers={"host": "evil.example.com"}).status_code == 403
+    assert (
+        client.post(
+            "/api/locations",
+            json={"name": "BadOrigin", "search_terms": ["Remote"]},
+            headers={"origin": "https://evil.example.com"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/locations",
+            json={"name": "CrossSite", "search_terms": ["Remote"]},
+            headers={"sec-fetch-site": "cross-site"},
+        ).status_code
+        == 403
+    )
+
+    # M1: CSV formula neutralization
+    for dangerous in ("=CMD|' /C calc'!A0", "+1+1", "-2+3", "@SUM(A1)", "\t=1+1", "\r=1+1", "  =SUM(A1)"):
+        assert _neutralize_csv_cell(dangerous).startswith("'")
+    assert _neutralize_csv_cell("Software Engineer") == "Software Engineer"
+    assert _neutralize_csv_cell(42) == 42
+
+    # M2: JobBatchItem rejects javascript: URLs
+    with pytest.raises(ValidationError):
+        JobBatchItem(
+            fingerprint="acme::eng::1",
+            url="javascript:alert(1)",
+            title="Engineer",
+            company="Acme",
+            location_id=1,
+            source_board="indeed",
+            confidence_score=90,
+        )
+
+    # M3: Resume upload size limit, NUL/control filename rejection, and stale file pruning
+    import asyncio
+    from fastapi import HTTPException, UploadFile
+    from backend.main import upload_resume
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(upload_resume(UploadFile(filename="bad\x00name.md", file=io.BytesIO(b"# Resume"))))
+    assert exc_info.value.status_code == 400
+
+    oversized = b"a" * (5 * 1024 * 1024 + 1)
+    r_big = client.post(
+        "/api/resume/upload",
+        files={"file": ("huge.md", oversized, "text/markdown")},
+    )
+    assert r_big.status_code == 413
+
+    r_ok1 = client.post(
+        "/api/resume/upload",
+        files={"file": ("first_resume.md", b"# First Resume", "text/markdown")},
+    )
+    assert r_ok1.status_code == 200
+    resumes_dir = isolated_env / "resumes"
+    assert (resumes_dir / "first_resume.md").is_file()
+
+    r_ok2 = client.post(
+        "/api/resume/upload",
+        files={"file": ("second_resume.md", b"# Second Resume", "text/markdown")},
+    )
+    assert r_ok2.status_code == 200
+    assert (resumes_dir / "second_resume.md").is_file()
+    assert not (resumes_dir / "first_resume.md").exists()
+
+    # P1: GZip compression + static Cache-Control headers
+    locs = client.get("/api/locations").json()
+    loc_id = locs[0]["id"]
+    batch_res = client.post(
+        "/api/jobs/batch",
+        json={
+            "jobs": [
+                {
+                    "fingerprint": f"gzipco::engineer {idx}::{loc_id}",
+                    "url": f"https://example.com/jobs/{idx}",
+                    "title": f"Backend Engineer {idx}",
+                    "company": "GzipCo",
+                    "location_id": loc_id,
+                    "source_board": "indeed",
+                    "confidence_score": 88,
+                    "description": "Cloud APIs and Python microservices. " * 40,
+                }
+                for idx in range(3)
+            ]
+        },
+    )
+    assert batch_res.status_code == 200
+    gzip_resp = client.get("/api/jobs", headers={"Accept-Encoding": "gzip"})
+    assert gzip_resp.status_code == 200
+    assert gzip_resp.headers.get("content-encoding") == "gzip"
+
+    static_dir = PROJECT_ROOT / "frontend" / "dist"
+    if (static_dir / "index.html").is_file():
+        idx_resp = client.get("/")
+        assert idx_resp.headers.get("cache-control") == "no-cache"
+        asset_files = list((static_dir / "assets").glob("*.js"))
+        if asset_files:
+            asset_resp = client.get(f"/assets/{asset_files[0].name}")
+            assert asset_resp.headers.get("cache-control") == "public, max-age=31536000, immutable"
+
+
+def test_security_ssrf_webhooks_manual_intake_and_scrapers(monkeypatch: pytest.MonkeyPatch):
+    import worker.notify as notify_mod
+    from worker.ats_scraper import _is_allowed_smartrecruiters_detail_url
+
+    # H4: _validate_public_http_url blocks backslash bypass, CGNAT, and IPv4-mapped CGNAT
+    for bad_url in (
+        "http://127.0.0.1\\@example.com/",
+        "http://100.64.0.1/",
+        "http://[::ffff:100.64.0.1]/",
+    ):
+        with pytest.raises(ValueError):
+            _validate_public_http_url(bad_url, resolve_dns=False)
+
+    # H3: send_webhook blocks SSRF targets and masks Basic-Auth userinfo in errors
+    for blocked in (
+        "http://127.0.0.1:8000/hook",
+        "http://169.254.169.254/latest/meta-data",
+        "http://host.docker.internal:11434/api/tags",
+        "http://127.0.0.1\\@example.com/hook",
+    ):
+        ok, _, detail = notify_mod.send_webhook(blocked, "Alert", "Body")
+        assert ok is False, f"Expected SSRF block for {blocked}"
+        assert "rejected" in detail.lower()
+
+    ok_auth, _, detail_auth = notify_mod.send_webhook(
+        "http://secretuser:s3cr3tpass@127.0.0.1:8000/hook/tok12345678",
+        "Alert",
+        "Body",
+    )
+    assert ok_auth is False
+    assert "secretuser" not in detail_auth
+    assert "s3cr3tpass" not in detail_auth
+    assert "tok12345678" not in detail_auth
+
+    # M5: SmartRecruiters skips non-api.smartrecruiters.com detail_ref URLs
+    assert _is_allowed_smartrecruiters_detail_url("https://api.smartrecruiters.com/v1/companies/acme/postings/1") is True
+    assert _is_allowed_smartrecruiters_detail_url("https://evil.example.com/v1/companies/acme/postings/1") is False
+    assert _is_allowed_smartrecruiters_detail_url("http://api.smartrecruiters.com/v1/companies/acme/postings/1") is False
+
+    # L4: notify-send passes "--" separator before untrusted title/message
+    recorded_cmds: list[list[str]] = []
+
+    class FakeProc:
+        returncode = 0
+
+    monkeypatch.setattr(notify_mod.shutil, "which", lambda cmd: "/usr/bin/notify-send")
+    monkeypatch.setattr(
+        notify_mod.subprocess,
+        "run",
+        lambda cmd, **kwargs: (recorded_cmds.append(list(cmd)), FakeProc())[1],
+    )
+    assert notify_mod._notify_linux("-i", "--help") is True
+    assert recorded_cmds == [["notify-send", "--", "-i", "--help"]]
+
+    # Verify _PinnedIPAdapter actually dials the pinned IP instead of re-resolving DNS
+    import requests
+    import urllib3.util.connection as u3conn
+    from worker._common import make_pinned_http_session
+
+    dialed_addrs: list[tuple[str, int]] = []
+
+    def _fake_create_connection(address, *args, **kwargs):
+        dialed_addrs.append(tuple(address))
+        raise OSError("stop-after-capture")
+
+    monkeypatch.setattr(u3conn, "create_connection", _fake_create_connection)
+    sess = make_pinned_http_session("example.com", "93.184.216.34")
+    try:
+        assert sess.trust_env is False
+        with pytest.raises(requests.RequestException):
+            sess.get("https://example.com/job/1", timeout=2)
+    finally:
+        sess.close()
+    assert dialed_addrs == [("93.184.216.34", 443)]

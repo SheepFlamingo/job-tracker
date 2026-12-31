@@ -18,34 +18,36 @@ try:
 except ImportError:  # pragma: no cover
     BeautifulSoup = None  # type: ignore[assignment]
 
+if __package__:
+    from ._common import (
+        DEFAULT_JSON_HEADERS as DEFAULT_HEADERS,
+        REQUEST_TIMEOUT_SECONDS,
+        build_role_specs as _build_role_specs,
+        collapse_ws as _collapse_ws,
+        extract_salary as _extract_salary,
+        is_http_url,
+        normalize_iso_utc as _normalize_iso_utc,
+        role_matches_title as _role_matches_title,
+        strip_html as _strip_html,
+    )
+else:
+    from _common import (  # type: ignore[no-redef]
+        DEFAULT_JSON_HEADERS as DEFAULT_HEADERS,
+        REQUEST_TIMEOUT_SECONDS,
+        build_role_specs as _build_role_specs,
+        collapse_ws as _collapse_ws,
+        extract_salary as _extract_salary,
+        is_http_url,
+        normalize_iso_utc as _normalize_iso_utc,
+        role_matches_title as _role_matches_title,
+        strip_html as _strip_html,
+    )
+
 REMOTIVE_API_URL = "https://remotive.com/api/remote-jobs"
-REQUEST_TIMEOUT_SECONDS = 10
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
-DEFAULT_HEADERS = {
-    "User-Agent": USER_AGENT,
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "en-US,en;q=0.9",
-}
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
-_ROLE_STOPWORDS = frozenset(
-    {"of", "and", "the", "in", "for", "a", "an", "to", "with", "at", "on", "or"}
-)
 _LOC_STOPWORDS = frozenset(
     {"remote", "only", "in", "the", "or", "and", "for", "from", "based", "work", "job", "jobs"}
-)
-
-_SALARY_FALLBACK_RE = re.compile(
-    r"\$\s?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:\s*[-–—to]+\s*\$?\s*\d{1,3}(?:,\d{3})+(?:\.\d+)?)?"
-    r"(?:\s*(?:/\s*(?:yr|year|hr|hour)|per\s+(?:year|hour)|annually|hourly))?"
-    r"|\$\s?\d{2,3}\s*[kK](?:\s*[-–—to]+\s*\$?\s*\d{2,3}\s*[kK])?"
-    r"(?:\s*(?:/\s*(?:yr|year)|per\s+year|annually))?"
-    r"|\$\s?\d{2,3}(?:\.\d{2})?\s*(?:/\s*(?:hr|hour)|per\s+hour)",
-    re.IGNORECASE,
 )
 
 _US_TARGET_RE = re.compile(r"\b(?:us|usa|united\s+states)\b", re.IGNORECASE)
@@ -60,83 +62,6 @@ _NON_US_ONLY_LOC_RE = re.compile(
     re.IGNORECASE,
 )
 _GLOBAL_ALLOW_RE = re.compile(r"\b(?:worldwide|anywhere)\b", re.IGNORECASE)
-
-
-def _collapse_ws(text: Optional[str]) -> str:
-    if not text:
-        return ""
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _strip_html(raw: Any) -> str:
-    if raw is None:
-        return ""
-    text = html.unescape(str(raw))
-    if not text.strip():
-        return ""
-    if "<" in text and ">" in text:
-        if BeautifulSoup is not None:
-            text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
-        else:
-            text = re.sub(r"<[^>]+>", " ", text)
-    return _collapse_ws(text)
-
-
-def _normalize_iso_utc(value: Any) -> Optional[str]:
-    if value is None or isinstance(value, bool):
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if len(text) == 10 and text[4:5] == "-" and text[7:8] == "-":
-        return f"{text}T00:00:00Z"
-    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _extract_salary(text: str) -> Optional[str]:
-    if not text:
-        return None
-    match = _SALARY_FALLBACK_RE.search(text)
-    return _collapse_ws(match.group(0)) if match else None
-
-
-def _build_role_specs(target_roles: list[str]) -> list[tuple[str, list[str]]]:
-    role_specs: list[tuple[str, list[str]]] = []
-    for role in target_roles or []:
-        cleaned = _collapse_ws(str(role))
-        if not cleaned:
-            continue
-        all_tokens = _TOKEN_RE.findall(cleaned.lower())
-        sig_tokens = list(dict.fromkeys(tok for tok in all_tokens if tok not in _ROLE_STOPWORDS))
-        if not sig_tokens:
-            sig_tokens = list(dict.fromkeys(all_tokens))
-        role_specs.append((cleaned.lower(), sig_tokens))
-    return role_specs
-
-
-def _role_matches_title(title: str, role_specs: list[tuple[str, list[str]]]) -> bool:
-    if not role_specs:
-        return True
-    title_lower = (title or "").lower()
-    title_tokens = set(_TOKEN_RE.findall(title_lower))
-    for phrase_lower, significant_tokens in role_specs:
-        if phrase_lower and phrase_lower in title_lower:
-            return True
-        if significant_tokens:
-            needed = max(1, math.ceil(len(significant_tokens) / 2))
-            matched = sum(1 for tok in significant_tokens if tok in title_tokens)
-            if matched >= needed:
-                return True
-    return False
 
 
 def _location_inputs(location: dict[str, Any]) -> list[str]:
@@ -196,7 +121,7 @@ def parse_remotive_response(payload: Any) -> list[dict[str, Any]]:
             continue
         title = _collapse_ws(str(item.get("title") or ""))
         url = str(item.get("url") or "").strip()
-        if not title or not url:
+        if not title or not url or not is_http_url(url):
             continue
 
         company = _collapse_ws(str(item.get("company_name") or "")) or "Unknown Company"

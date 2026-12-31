@@ -305,16 +305,12 @@ def archive_stale_inbox_jobs(
     else:
         now = now_utc.astimezone(timezone.utc)
 
-    cutoff = now - timedelta(days=ARCHIVE_AFTER_DAYS)
+    cutoff_iso = (now - timedelta(days=ARCHIVE_AFTER_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     rows = conn.execute(
-        "SELECT id, last_activity_at FROM jobs WHERE status = 'Inbox'"
+        "SELECT id FROM jobs WHERE status = 'Inbox' AND last_activity_at < ?",
+        (cutoff_iso,),
     ).fetchall()
-
-    stale_ids: list[int] = []
-    for row in rows:
-        activity_dt = parse_iso_utc(row["last_activity_at"])
-        if activity_dt is not None and activity_dt < cutoff:
-            stale_ids.append(int(row["id"]))
+    stale_ids = [int(row["id"]) for row in rows]
 
     if not stale_ids:
         return 0

@@ -79,8 +79,13 @@ export default function StatusBar({
   const rawLogs = Array.isArray(scrapeStatus?.logs) ? scrapeStatus.logs : [];
   const recentLogs = rawLogs.slice(-20);
 
-  const cliCommand = activeLocation?.name
-    ? `docker compose run --rm worker --hours ${lookbackHours} --location "${activeLocation.name}"`
+  const safeLocationArg = activeLocation?.name
+    ? String(activeLocation.name)
+        .replace(/[\r\n\x00]/g, ' ')
+        .replace(/(["\\$`])/g, '\\$1')
+    : '';
+  const cliCommand = safeLocationArg
+    ? `docker compose run --rm worker --hours ${lookbackHours} --location "${safeLocationArg}"`
     : `docker compose run --rm worker --hours ${lookbackHours}`;
 
   const exportUrl = api.getExportUrl({
@@ -89,38 +94,22 @@ export default function StatusBar({
     include_archived: activeTab === 'archive',
   });
 
-  // Close CLI popover on outside click or Escape
+  // Close CLI / Sources popovers on outside click or Escape
   useEffect(() => {
-    if (!cliOpen) return;
+    if (!cliOpen && !sourcesOpen) return;
     const handleMouseDown = (e) => {
-      if (cliPopoverRef.current && !cliPopoverRef.current.contains(e.target)) {
+      if (cliOpen && cliPopoverRef.current && !cliPopoverRef.current.contains(e.target)) {
         setCliOpen(false);
       }
-    };
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape') setCliOpen(false);
-    };
-    document.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [cliOpen]);
-
-  // Close Sources popover on outside click or Escape
-  useEffect(() => {
-    if (!sourcesOpen) return;
-    const handleMouseDown = (e) => {
-      if (
-        sourcesPopoverRef.current &&
-        !sourcesPopoverRef.current.contains(e.target)
-      ) {
+      if (sourcesOpen && sourcesPopoverRef.current && !sourcesPopoverRef.current.contains(e.target)) {
         setSourcesOpen(false);
       }
     };
     const handleKeyDown = (e) => {
-      if (e.key === 'Escape') setSourcesOpen(false);
+      if (e.key === 'Escape') {
+        setCliOpen(false);
+        setSourcesOpen(false);
+      }
     };
     document.addEventListener('mousedown', handleMouseDown);
     window.addEventListener('keydown', handleKeyDown);
@@ -128,7 +117,7 @@ export default function StatusBar({
       document.removeEventListener('mousedown', handleMouseDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [sourcesOpen]);
+  }, [cliOpen, sourcesOpen]);
 
   // Auto-scroll expanded live log box to newest line
   useEffect(() => {
@@ -517,6 +506,7 @@ export default function StatusBar({
             type="button"
             onClick={onRefresh}
             disabled={isRefreshing}
+            aria-label="Refresh data"
             title="Refresh data from database"
             className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-100 disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
           >

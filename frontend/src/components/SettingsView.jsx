@@ -43,6 +43,40 @@ function mergeEnabledSources(raw) {
   return merged;
 }
 
+function normalizeConfigResponse(cfg) {
+  const loadedThreshold =
+    typeof cfg?.confidence_threshold === 'number' && !Number.isNaN(cfg.confidence_threshold)
+      ? cfg.confidence_threshold
+      : 80;
+  const loadedNotify =
+    typeof cfg?.notification_threshold === 'number' && !Number.isNaN(cfg.notification_threshold)
+      ? Math.min(100, Math.max(loadedThreshold, Math.round(cfg.notification_threshold)))
+      : null;
+  return {
+    target_roles: Array.isArray(cfg?.target_roles) ? cfg.target_roles : [],
+    experience_range: cfg?.experience_range ?? '',
+    blocked_titles: Array.isArray(cfg?.blocked_titles) ? cfg.blocked_titles : [],
+    blocked_cohorts: Array.isArray(cfg?.blocked_cohorts) ? cfg.blocked_cohorts : [],
+    company_watchlists: Array.isArray(cfg?.company_watchlists) ? cfg.company_watchlists : [],
+    confidence_threshold: loadedThreshold,
+    notification_threshold: loadedNotify,
+    webhook_url: typeof cfg?.webhook_url === 'string' ? cfg.webhook_url : '',
+    enabled_sources: mergeEnabledSources(cfg?.enabled_sources),
+    followup_days:
+      typeof cfg?.followup_days === 'number' && !Number.isNaN(cfg.followup_days)
+        ? Math.min(90, Math.max(1, Math.round(cfg.followup_days)))
+        : DEFAULT_FOLLOWUP_DAYS,
+    lookback_hours:
+      typeof cfg?.lookback_hours === 'number' && !Number.isNaN(cfg.lookback_hours)
+        ? cfg.lookback_hours
+        : 48,
+    global_scoring_notes: cfg?.global_scoring_notes ?? '',
+    clearance_status: CLEARANCE_OPTIONS.includes(cfg?.clearance_status)
+      ? cfg.clearance_status
+      : 'None',
+  };
+}
+
 const QUICK_BLOCKED_TITLES = [
   'Senior',
   'Sr.',
@@ -123,38 +157,7 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
           api.getResume(),
         ]);
         if (cancelled) return;
-        const loadedThreshold =
-          typeof cfg.confidence_threshold === 'number'
-            ? cfg.confidence_threshold
-            : 80;
-        const loadedNotify =
-          typeof cfg.notification_threshold === 'number' &&
-          !Number.isNaN(cfg.notification_threshold)
-            ? Math.min(100, Math.max(loadedThreshold, Math.round(cfg.notification_threshold)))
-            : null;
-        setConfig({
-          target_roles: Array.isArray(cfg.target_roles) ? cfg.target_roles : [],
-          experience_range: cfg.experience_range ?? '',
-          blocked_titles: Array.isArray(cfg.blocked_titles) ? cfg.blocked_titles : [],
-          blocked_cohorts: Array.isArray(cfg.blocked_cohorts) ? cfg.blocked_cohorts : [],
-          company_watchlists: Array.isArray(cfg.company_watchlists)
-            ? cfg.company_watchlists
-            : [],
-          confidence_threshold: loadedThreshold,
-          notification_threshold: loadedNotify,
-          webhook_url: typeof cfg.webhook_url === 'string' ? cfg.webhook_url : '',
-          enabled_sources: mergeEnabledSources(cfg.enabled_sources),
-          followup_days:
-            typeof cfg.followup_days === 'number' && !Number.isNaN(cfg.followup_days)
-              ? Math.min(90, Math.max(1, Math.round(cfg.followup_days)))
-              : DEFAULT_FOLLOWUP_DAYS,
-          lookback_hours:
-            typeof cfg.lookback_hours === 'number' ? cfg.lookback_hours : 48,
-          global_scoring_notes: cfg.global_scoring_notes ?? '',
-          clearance_status: CLEARANCE_OPTIONS.includes(cfg.clearance_status)
-            ? cfg.clearance_status
-            : 'None',
-        });
+        setConfig(normalizeConfigResponse(cfg));
         setConfigUpdatedAt(cfg.updated_at || '');
         setResume({
           content: res.content ?? '',
@@ -225,31 +228,7 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
         global_scoring_notes: config.global_scoring_notes,
         clearance_status: validClearance,
       });
-      setConfig({
-        target_roles: updated.target_roles || [],
-        experience_range: updated.experience_range || '',
-        blocked_titles: updated.blocked_titles || [],
-        blocked_cohorts: updated.blocked_cohorts || [],
-        company_watchlists: Array.isArray(updated.company_watchlists)
-          ? updated.company_watchlists
-          : [],
-        confidence_threshold: updated.confidence_threshold,
-        notification_threshold:
-          typeof updated.notification_threshold === 'number'
-            ? updated.notification_threshold
-            : null,
-        webhook_url: typeof updated.webhook_url === 'string' ? updated.webhook_url : '',
-        enabled_sources: mergeEnabledSources(updated.enabled_sources),
-        followup_days:
-          typeof updated.followup_days === 'number'
-            ? updated.followup_days
-            : DEFAULT_FOLLOWUP_DAYS,
-        lookback_hours: updated.lookback_hours,
-        global_scoring_notes: updated.global_scoring_notes || '',
-        clearance_status: CLEARANCE_OPTIONS.includes(updated.clearance_status)
-          ? updated.clearance_status
-          : 'None',
-      });
+      setConfig(normalizeConfigResponse(updated));
       setConfigUpdatedAt(updated.updated_at || '');
       setConfigStatus({ type: 'ok', text: 'Scoring & filter config saved.' });
       onConfigOrResumeUpdated?.({ config: updated });
@@ -503,7 +482,7 @@ export default function SettingsView({ onConfigOrResumeUpdated }) {
                 onChange={(vals) =>
                   setConfig((prev) => ({ ...prev, company_watchlists: vals }))
                 }
-                placeholder="e.g. greenhouse:stripe, lever:netflix, ashby:linear, smartrecruiters:visa"
+                placeholder="e.g. greenhouse:stripe, lever:palantir, ashby:linear, smartrecruiters:experian"
                 splitOnComma
                 chipTone="sky"
               />

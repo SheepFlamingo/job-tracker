@@ -1,8 +1,39 @@
 """Pydantic v2 request/response schemas and canonical enums matching docs/CONTRACTS.md."""
 
+import re
 from typing import Any, Literal, Optional
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+_BUILTIN_SLUG_HOST_RE = re.compile(r"^(?:www\.)?builtin[a-z]*\.(?:com|org)$", re.IGNORECASE)
+
+
+def _validate_optional_builtin_slug(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("builtin_slug must be a string")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if "\\" in cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00", "?", "#")):
+        raise ValueError("builtin_slug must not contain backslashes, query strings, or fragments")
+    candidate = cleaned if "://" in cleaned else f"https://{cleaned}"
+    try:
+        parsed = urlparse(candidate)
+    except ValueError as exc:
+        raise ValueError("Invalid builtin_slug URL") from exc
+    if (parsed.scheme or "").lower() not in {"http", "https"}:
+        raise ValueError("builtin_slug must use http or https")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("builtin_slug must not contain credentials")
+    if parsed.port not in (None, 80, 443):
+        raise ValueError("builtin_slug must not specify a non-standard port")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not _BUILTIN_SLUG_HOST_RE.match(host):
+        raise ValueError("builtin_slug must be a valid Built In domain (e.g. builtinchicago.org)")
+    return cleaned
 
 WorkMode = Literal["Remote", "Hybrid", "Onsite", "Unknown"]
 
@@ -78,6 +109,11 @@ class LocationCreate(BaseModel):
             raise ValueError("Location name cannot be blank")
         return cleaned
 
+    @field_validator("builtin_slug", mode="before")
+    @classmethod
+    def validate_builtin_slug(cls, value: Any) -> Optional[str]:
+        return _validate_optional_builtin_slug(value)
+
 
 class LocationUpdate(BaseModel):
     name: Optional[str] = None
@@ -95,6 +131,11 @@ class LocationUpdate(BaseModel):
         if not cleaned:
             raise ValueError("Location name cannot be blank")
         return cleaned
+
+    @field_validator("builtin_slug", mode="before")
+    @classmethod
+    def validate_builtin_slug(cls, value: Any) -> Optional[str]:
+        return _validate_optional_builtin_slug(value)
 
 
 class LocationOut(BaseModel):
@@ -243,6 +284,14 @@ class JobBatchItem(BaseModel):
     extracted_salary: Optional[str] = None
     description: str = ""
     posted_at: Optional[str] = None
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned.lower().startswith(("http://", "https://")):
+            raise ValueError("Job URL must start with http:// or https://")
+        return cleaned
 
 
 class JobBatchRequest(BaseModel):

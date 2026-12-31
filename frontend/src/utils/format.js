@@ -113,29 +113,27 @@ export function formatFullDateTime(isoString) {
   });
 }
 
+export function isSafeHttpUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function getScoreStyle(score) {
   if (score >= 90) {
-    return {
-      badge: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
-      bar: 'bg-emerald-400',
-    };
+    return { badge: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35' };
   }
   if (score >= 82) {
-    return {
-      badge: 'bg-sky-500/15 text-sky-300 border-sky-500/35',
-      bar: 'bg-sky-400',
-    };
+    return { badge: 'bg-sky-500/15 text-sky-300 border-sky-500/35' };
   }
   if (score >= 70) {
-    return {
-      badge: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
-      bar: 'bg-amber-400',
-    };
+    return { badge: 'bg-amber-500/15 text-amber-300 border-amber-500/35' };
   }
-  return {
-    badge: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
-    bar: 'bg-rose-400',
-  };
+  return { badge: 'bg-rose-500/15 text-rose-300 border-rose-500/35' };
 }
 
 export function getWorkModeStyle(mode) {

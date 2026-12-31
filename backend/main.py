@@ -16,10 +16,11 @@ import sys
 import threading
 from typing import Any, Literal, Optional
 
-from fastapi import Body, FastAPI, File, HTTPException, Query, Response, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pypdf import PdfReader
+from starlette.middleware.gzip import GZipMiddleware
 
 from .db import (
     archive_stale_inbox_jobs,
@@ -69,6 +70,175 @@ from .models import (
     WeeklyActivityPoint,
 )
 from .seed import DEFAULT_CONFIG, DEFAULT_RESUME_CONTENT, DEFAULT_RESUME_FILENAME, seed_if_empty
+
+MAX_RESUME_UPLOAD_BYTES = 5 * 1024 * 1024
+MAX_RESUME_PDF_PAGES = 50
+MAX_RESUME_TEXT_CHARS = 200_000
+_ALLOWED_LOCAL_ORIGINS = frozenset(
+    {
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    }
+)
+_DEFAULT_ALLOWED_HOSTS = frozenset(
+    {"localhost", "127.0.0.1", "::1", "[::1]", "app", "testserver"}
+)
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _extract_host_without_port(raw_host: str) -> str:
+    host = (raw_host or "").strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        return host[: end + 1] if end != -1 else host
+    if host.count(":") == 1:
+        return host.rsplit(":", 1)[0]
+    return host
+
+
+def _allowed_hosts() -> set[str]:
+    extra = os.environ.get("ALLOWED_HOSTS") or ""
+    extras = {item.strip().lower() for item in extra.split(",") if item.strip()}
+    return set(_DEFAULT_ALLOWED_HOSTS) | extras
+
+
+def _neutralize_csv_cell(value: Any) -> Any:
+    """Prevent spreadsheet formula injection on exported CSV text fields."""
+    if not isinstance(value, str) or not value:
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    if value[0] in ("=", "+", "-", "@", "\t", "\r") or (
+        stripped and stripped[0] in ("=", "+", "-", "@")
+    ):
+        return "'" + value
+    return value
+
+
+def _query_jobs(
+    conn: sqlite3.Connection,
+    *,
+    location_id: Optional[int] = None,
+    include_archived: bool = False,
+    status: Optional[str] = None,
+) -> list[JobOut]:
+    conditions: list[str] = []
+    params: list[Any] = []
+    if location_id is not None:
+        conditions.append("j.location_id = ?")
+        params.append(location_id)
+    if status is not None:
+        conditions.append("j.status = ?")
+        params.append(status)
+    elif not include_archived:
+        conditions.append("j.status NOT IN ('Archived', 'Ignored')")
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    rows = conn.execute(
+        f"""
+        SELECT j.*, l.name AS location_name
+        FROM jobs j
+        JOIN locations l ON l.id = j.location_id
+        {where_clause}
+        ORDER BY j.confidence_score DESC, j.created_at DESC
+        """,
+        params,
+    ).fetchall()
+    return [_row_to_job(row) for row in rows]
+
+
+def _insert_job_with_event(
+    conn: sqlite3.Connection,
+    *,
+    fingerprint: str,
+    url: str,
+    title: str,
+    company: str,
+    location_id: int,
+    work_mode: str,
+    source_board: str,
+    confidence_score: int,
+    clearance_mentioned: bool,
+    summary: str,
+    strengths: list[str],
+    gaps: list[str],
+    extracted_yoe: str,
+    extracted_salary: Optional[str],
+    description: str,
+    posted_at: Optional[str],
+    now: str,
+) -> int:
+    cursor = conn.execute(
+        """
+        INSERT INTO jobs (
+            fingerprint, url, title, company, location_id, work_mode, source_board,
+            status, confidence_score, clearance_mentioned, summary, strengths, gaps,
+            extracted_yoe, extracted_salary, description, user_notes, posted_at,
+            created_at, last_activity_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'Inbox', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+        """,
+        (
+            fingerprint,
+            url,
+            title,
+            company,
+            location_id,
+            work_mode,
+            source_board,
+            confidence_score,
+            1 if clearance_mentioned else 0,
+            summary,
+            json.dumps(strengths),
+            json.dumps(gaps),
+            extracted_yoe,
+            extracted_salary,
+            description,
+            posted_at,
+            now,
+            now,
+        ),
+    )
+    new_job_id = int(cursor.lastrowid)
+    conn.execute(
+        """
+        INSERT INTO job_status_events (job_id, from_status, to_status, changed_at)
+        VALUES (?, NULL, 'Inbox', ?)
+        """,
+        (new_job_id, now),
+    )
+    return new_job_id
+
+
+def _sync_ignored_fingerprints(
+    conn: sqlite3.Connection,
+    rows: list[sqlite3.Row],
+    new_status: str,
+    now: str,
+) -> None:
+    if not rows:
+        return
+    if new_status == "Ignored":
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO filtered_fingerprints (
+                fingerprint, url, reason, created_at
+            )
+            VALUES (?, ?, 'user_ignored', ?)
+            """,
+            [(row["fingerprint"], row["url"], now) for row in rows],
+        )
+    elif new_status == "Inbox":
+        conn.executemany(
+            """
+            DELETE FROM filtered_fingerprints
+            WHERE fingerprint = ? AND reason = 'user_ignored'
+            """,
+            [(row["fingerprint"],) for row in rows],
+        )
+
 
 _EXPORT_CSV_COLUMNS: tuple[str, ...] = (
     "id",
@@ -234,6 +404,28 @@ class _ScrapeManager:
                     self._exit_code = exit_code
                     self._process = None
 
+    def _terminate_process(self, proc: subprocess.Popen[str], timeout: float) -> None:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        with self._lock:
+            if self._process is proc:
+                self._running = False
+                if self._finished_at is None:
+                    self._finished_at = utc_now_iso()
+                self._exit_code = proc.returncode
+                self._process = None
+
     def stop(self, timeout: float = 5.0) -> ScrapeStatusOut:
         with self._lock:
             if not self._running or self._process is None:
@@ -247,55 +439,16 @@ class _ScrapeManager:
             self._last_line = cancel_line
             proc = self._process
 
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
-            except Exception:
-                pass
-
+        self._terminate_process(proc, timeout)
         with self._lock:
-            if self._process is proc:
-                self._running = False
-                if self._finished_at is None:
-                    self._finished_at = utc_now_iso()
-                self._exit_code = proc.returncode
-                self._process = None
             return self._snapshot_locked()
 
     def shutdown(self, timeout: float = 5.0) -> None:
         with self._lock:
             proc = self._process
-
         if proc is None:
             return
-
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
-            except Exception:
-                pass
-
-        with self._lock:
-            if self._process is proc:
-                self._running = False
-                if self._finished_at is None:
-                    self._finished_at = utc_now_iso()
-                self._exit_code = proc.returncode
-                self._process = None
+        self._terminate_process(proc, timeout)
 
 
 _scrape_manager = _ScrapeManager()
@@ -314,22 +467,35 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Local AI Job Aggregator & Kanban Tracker",
-    version="1.2.0",
+    version="1.3.0",
     lifespan=lifespan,
 )
 
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-    ],
-    allow_credentials=True,
+    allow_origins=sorted(_ALLOWED_LOCAL_ORIGINS),
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _local_origin_and_host_guard(request: Request, call_next):
+    host = _extract_host_without_port(request.headers.get("host", ""))
+    if host and host not in _allowed_hosts():
+        return JSONResponse(status_code=403, content={"detail": "Forbidden host header"})
+
+    if request.method.upper() not in _SAFE_METHODS:
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in {"same-origin", "same-site", "none"}:
+            return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked"})
+        origin = (request.headers.get("origin") or "").strip().rstrip("/").lower()
+        if origin and origin not in _ALLOWED_LOCAL_ORIGINS:
+            return JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked"})
+
+    return await call_next(request)
 
 
 def _json_loads_list(raw: Optional[str]) -> list[str]:
@@ -721,6 +887,8 @@ def update_resume(payload: ResumeUpdate) -> ResumeOut:
 @app.post("/api/resume/upload", response_model=ResumeOut)
 async def upload_resume(file: UploadFile = File(...)) -> ResumeOut:
     raw_name = file.filename or ""
+    if any(ord(ch) < 32 for ch in raw_name):
+        raise HTTPException(status_code=400, detail="Invalid filename")
     safe_name = re.split(r"[/\\]", raw_name)[-1].strip()
     if not safe_name or safe_name in (".", ".."):
         raise HTTPException(status_code=400, detail="Invalid filename")
@@ -732,7 +900,20 @@ async def upload_resume(file: UploadFile = File(...)) -> ResumeOut:
             detail="Unsupported file type. Only .pdf and .md files are allowed.",
         )
 
-    raw_bytes = await file.read()
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_RESUME_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Resume file exceeds {MAX_RESUME_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
+            )
+        chunks.append(chunk)
+    raw_bytes = b"".join(chunks)
 
     if ext == ".md":
         try:
@@ -742,16 +923,30 @@ async def upload_resume(file: UploadFile = File(...)) -> ResumeOut:
                 status_code=400,
                 detail="Uploaded .md file must be valid UTF-8 text.",
             ) from exc
+        if len(content) > MAX_RESUME_TEXT_CHARS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Resume text exceeds {MAX_RESUME_TEXT_CHARS:,} character limit.",
+            )
     else:
         try:
             reader = PdfReader(io.BytesIO(raw_bytes))
+            if len(reader.pages) > MAX_RESUME_PDF_PAGES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"PDF exceeds maximum supported page count ({MAX_RESUME_PDF_PAGES}).",
+                )
             pages = [(page.extract_text() or "").strip() for page in reader.pages]
             content = "\n\n".join(text for text in pages if text)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(
                 status_code=400,
                 detail=f"Failed to extract text from PDF: {exc}",
             ) from exc
+        if len(content) > MAX_RESUME_TEXT_CHARS:
+            content = content[:MAX_RESUME_TEXT_CHARS]
         if not content.strip():
             raise HTTPException(
                 status_code=400,
@@ -762,12 +957,19 @@ async def upload_resume(file: UploadFile = File(...)) -> ResumeOut:
             )
 
     resumes_dir = get_resumes_dir()
+    resolved_dir = resumes_dir.resolve()
     dest_path = (resumes_dir / safe_name).resolve()
     try:
-        dest_path.relative_to(resumes_dir.resolve())
+        dest_path.relative_to(resolved_dir)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid filename") from exc
     dest_path.write_bytes(raw_bytes)
+    for entry in resumes_dir.iterdir():
+        try:
+            if entry.is_file() and entry.resolve() != dest_path:
+                entry.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     now = utc_now_iso()
     with open_connection() as conn:
@@ -799,32 +1001,12 @@ def list_jobs(
 ) -> list[JobOut]:
     with open_connection() as conn:
         archive_stale_inbox_jobs(conn)
-
-        conditions: list[str] = []
-        params: list[Any] = []
-
-        if location_id is not None:
-            conditions.append("j.location_id = ?")
-            params.append(location_id)
-
-        if status is not None:
-            conditions.append("j.status = ?")
-            params.append(status)
-        elif not include_archived:
-            conditions.append("j.status NOT IN ('Archived', 'Ignored')")
-
-        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-        rows = conn.execute(
-            f"""
-            SELECT j.*, l.name AS location_name
-            FROM jobs j
-            JOIN locations l ON l.id = j.location_id
-            {where_clause}
-            ORDER BY j.confidence_score DESC, j.created_at DESC
-            """,
-            params,
-        ).fetchall()
-        return [_row_to_job(row) for row in rows]
+        return _query_jobs(
+            conn,
+            location_id=location_id,
+            include_archived=include_archived,
+            status=status,
+        )
 
 
 @app.get("/api/jobs/fingerprints", response_model=FingerprintsResponse)
@@ -891,60 +1073,25 @@ def create_jobs_batch(payload: JobBatchRequest) -> JobBatchResponse:
                     detail=f"Invalid location_id: {item.location_id}",
                 )
 
-            cursor = conn.execute(
-                """
-                INSERT INTO jobs (
-                    fingerprint,
-                    url,
-                    title,
-                    company,
-                    location_id,
-                    work_mode,
-                    source_board,
-                    status,
-                    confidence_score,
-                    clearance_mentioned,
-                    summary,
-                    strengths,
-                    gaps,
-                    extracted_yoe,
-                    extracted_salary,
-                    description,
-                    user_notes,
-                    posted_at,
-                    created_at,
-                    last_activity_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'Inbox', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
-                """,
-                (
-                    item.fingerprint,
-                    item.url,
-                    item.title,
-                    item.company,
-                    item.location_id,
-                    item.work_mode,
-                    item.source_board,
-                    item.confidence_score,
-                    1 if item.clearance_mentioned else 0,
-                    item.summary,
-                    json.dumps(item.strengths),
-                    json.dumps(item.gaps),
-                    item.extracted_yoe,
-                    item.extracted_salary,
-                    item.description,
-                    item.posted_at,
-                    now,
-                    now,
-                ),
-            )
-            new_job_id = int(cursor.lastrowid)
-            conn.execute(
-                """
-                INSERT INTO job_status_events (job_id, from_status, to_status, changed_at)
-                VALUES (?, NULL, 'Inbox', ?)
-                """,
-                (new_job_id, now),
+            new_job_id = _insert_job_with_event(
+                conn,
+                fingerprint=item.fingerprint,
+                url=item.url,
+                title=item.title,
+                company=item.company,
+                location_id=item.location_id,
+                work_mode=item.work_mode,
+                source_board=item.source_board,
+                confidence_score=item.confidence_score,
+                clearance_mentioned=item.clearance_mentioned,
+                summary=item.summary,
+                strengths=item.strengths,
+                gaps=item.gaps,
+                extracted_yoe=item.extracted_yoe,
+                extracted_salary=item.extracted_salary,
+                description=item.description,
+                posted_at=item.posted_at,
+                now=now,
             )
             added_ids.append(new_job_id)
             known_fingerprints.add(item.fingerprint)
@@ -1099,51 +1246,25 @@ def create_manual_job(payload: ManualJobCreate) -> JobOut:
             (fingerprint,),
         )
         try:
-            cursor = conn.execute(
-                """
-                INSERT INTO jobs (
-                    fingerprint,
-                    url,
-                    title,
-                    company,
-                    location_id,
-                    work_mode,
-                    source_board,
-                    status,
-                    confidence_score,
-                    clearance_mentioned,
-                    summary,
-                    strengths,
-                    gaps,
-                    extracted_yoe,
-                    extracted_salary,
-                    description,
-                    user_notes,
-                    posted_at,
-                    created_at,
-                    last_activity_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, 'manual', 'Inbox', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
-                """,
-                (
-                    fingerprint,
-                    url,
-                    title,
-                    company,
-                    payload.location_id,
-                    work_mode,
-                    confidence_score,
-                    1 if clearance_mentioned else 0,
-                    summary,
-                    json.dumps(strengths),
-                    json.dumps(gaps),
-                    extracted_yoe,
-                    final_salary,
-                    description,
-                    posted_at,
-                    now,
-                    now,
-                ),
+            new_job_id = _insert_job_with_event(
+                conn,
+                fingerprint=fingerprint,
+                url=url,
+                title=title,
+                company=company,
+                location_id=payload.location_id,
+                work_mode=work_mode,
+                source_board="manual",
+                confidence_score=confidence_score,
+                clearance_mentioned=clearance_mentioned,
+                summary=summary,
+                strengths=strengths,
+                gaps=gaps,
+                extracted_yoe=extracted_yoe,
+                extracted_salary=final_salary,
+                description=description,
+                posted_at=posted_at,
+                now=now,
             )
         except sqlite3.IntegrityError as exc:
             raise HTTPException(
@@ -1151,14 +1272,6 @@ def create_manual_job(payload: ManualJobCreate) -> JobOut:
                 detail="This job is already tracked in this location.",
             ) from exc
 
-        new_job_id = int(cursor.lastrowid)
-        conn.execute(
-            """
-            INSERT INTO job_status_events (job_id, from_status, to_status, changed_at)
-            VALUES (?, NULL, 'Inbox', ?)
-            """,
-            (new_job_id, now),
-        )
         created = _fetch_job_by_id(conn, new_job_id)
         if created is None:
             raise HTTPException(status_code=500, detail="Failed to retrieve created job")
@@ -1212,24 +1325,7 @@ def bulk_update_job_status(payload: JobBulkStatusRequest) -> JobBulkStatusRespon
                 event_rows,
             )
 
-            if payload.status == "Ignored":
-                conn.executemany(
-                    """
-                    INSERT OR REPLACE INTO filtered_fingerprints (
-                        fingerprint, url, reason, created_at
-                    )
-                    VALUES (?, ?, 'user_ignored', ?)
-                    """,
-                    [(row["fingerprint"], row["url"], now) for row in changed_rows],
-                )
-            elif payload.status == "Inbox":
-                conn.executemany(
-                    """
-                    DELETE FROM filtered_fingerprints
-                    WHERE fingerprint = ? AND reason = 'user_ignored'
-                    """,
-                    [(row["fingerprint"],) for row in changed_rows],
-                )
+            _sync_ignored_fingerprints(conn, changed_rows, payload.status, now)
 
     return JobBulkStatusResponse(
         updated_count=len(updated_ids),
@@ -1246,29 +1342,11 @@ def export_jobs(
 ) -> Response:
     with open_connection() as conn:
         archive_stale_inbox_jobs(conn)
-
-        conditions: list[str] = []
-        params: list[Any] = []
-
-        if location_id is not None:
-            conditions.append("j.location_id = ?")
-            params.append(location_id)
-
-        if not include_archived:
-            conditions.append("j.status NOT IN ('Archived', 'Ignored')")
-
-        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-        rows = conn.execute(
-            f"""
-            SELECT j.*, l.name AS location_name
-            FROM jobs j
-            JOIN locations l ON l.id = j.location_id
-            {where_clause}
-            ORDER BY j.confidence_score DESC, j.created_at DESC
-            """,
-            params,
-        ).fetchall()
-        jobs = [_row_to_job(row) for row in rows]
+        jobs = _query_jobs(
+            conn,
+            location_id=location_id,
+            include_archived=include_archived,
+        )
 
     if format == "json":
         payload_bytes = json.dumps(
@@ -1289,29 +1367,28 @@ def export_jobs(
     )
     writer.writeheader()
     for job in jobs:
-        writer.writerow(
-            {
-                "id": job.id,
-                "status": job.status,
-                "confidence_score": job.confidence_score,
-                "title": job.title,
-                "company": job.company,
-                "location_name": job.location_name,
-                "work_mode": job.work_mode,
-                "source_board": job.source_board,
-                "extracted_salary": job.extracted_salary or "",
-                "extracted_yoe": job.extracted_yoe,
-                "clearance_mentioned": job.clearance_mentioned,
-                "posted_at": job.posted_at or "",
-                "url": job.url,
-                "summary": job.summary,
-                "strengths": "; ".join(job.strengths),
-                "gaps": "; ".join(job.gaps),
-                "user_notes": job.user_notes,
-                "created_at": job.created_at,
-                "last_activity_at": job.last_activity_at,
-            }
-        )
+        row_data = {
+            "id": job.id,
+            "status": job.status,
+            "confidence_score": job.confidence_score,
+            "title": job.title,
+            "company": job.company,
+            "location_name": job.location_name,
+            "work_mode": job.work_mode,
+            "source_board": job.source_board,
+            "extracted_salary": job.extracted_salary or "",
+            "extracted_yoe": job.extracted_yoe,
+            "clearance_mentioned": job.clearance_mentioned,
+            "posted_at": job.posted_at or "",
+            "url": job.url,
+            "summary": job.summary,
+            "strengths": "; ".join(job.strengths),
+            "gaps": "; ".join(job.gaps),
+            "user_notes": job.user_notes,
+            "created_at": job.created_at,
+            "last_activity_at": job.last_activity_at,
+        }
+        writer.writerow({k: _neutralize_csv_cell(v) for k, v in row_data.items()})
     return Response(
         content=buf.getvalue().encode("utf-8"),
         media_type="text/csv; charset=utf-8",
@@ -1362,25 +1439,8 @@ def update_job(job_id: int, payload: JobUpdate) -> JobOut:
                 (job_id, existing["status"], payload.status, now),
             )
 
-        if "status" in fields:
-            if payload.status == "Ignored":
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO filtered_fingerprints (
-                        fingerprint, url, reason, created_at
-                    )
-                    VALUES (?, ?, 'user_ignored', ?)
-                    """,
-                    (existing["fingerprint"], existing["url"], now),
-                )
-            elif payload.status == "Inbox":
-                conn.execute(
-                    """
-                    DELETE FROM filtered_fingerprints
-                    WHERE fingerprint = ? AND reason = 'user_ignored'
-                    """,
-                    (existing["fingerprint"],),
-                )
+        if "status" in fields and payload.status is not None:
+            _sync_ignored_fingerprints(conn, [existing], payload.status, now)
 
         updated = _fetch_job_by_id(conn, job_id)
         if updated is None:
@@ -1880,10 +1940,15 @@ def serve_spa(full_path: str):
         except ValueError as exc:
             raise HTTPException(status_code=404, detail="Not found") from exc
         if candidate.is_file():
-            return FileResponse(candidate)
+            cache_headers = (
+                {"Cache-Control": "public, max-age=31536000, immutable"}
+                if full_path.startswith("assets/")
+                else {"Cache-Control": "no-cache"}
+            )
+            return FileResponse(candidate, headers=cache_headers)
 
     index_file = static_root / "index.html"
     if index_file.is_file():
-        return FileResponse(index_file)
+        return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
 
     raise HTTPException(status_code=404, detail="Frontend bundle not found")

@@ -76,7 +76,7 @@ The launcher creates `.env`, asks one question to match your hardware (GPU / CPU
 5. Drag cards across columns (`Inbox / To Apply` → `Applied` → `Waiting` → `Interview` → `Offer` / `Rejected`), filter by **Work Mode**, **Has Salary**, **Board**, or **Sort**, use **Select** in Inbox for bulk Archive/Ignore, click **`+ Add Job`** to score any pasted URL or description straight into Inbox, take notes in the detail drawer, check the **Analytics** tab for funnel conversion & response timelines, or click **Export CSV** anytime.
 
 ### Optional Free ATS Watchlists, Remotive, USAJOBS & Webhook Alerts
-- **Company Watchlists (Zero API Keys):** In **Settings & Resume → Company Watchlists (Optional)**, add entries like `greenhouse:stripe`, `lever:netflix`, `ashby:linear`, `smartrecruiters:acme`, or paste full public board URLs to pull roles directly from official JSON APIs alongside JobSpy, Built In, and **Remotive** (remote-only public JSON API).
+- **Company Watchlists (Zero API Keys):** In **Settings & Resume → Company Watchlists (Optional)**, add entries like `greenhouse:stripe`, `lever:palantir`, `ashby:linear`, `smartrecruiters:experian`, or paste full public board URLs to pull roles directly from official JSON APIs alongside JobSpy, Built In, and **Remotive** (remote-only public JSON API; note Remotive's free feed currently returns a delayed 10-job sample that often filters out on short `<= 7d` lookbacks).
 - **Per-Source Toggles:** Toggle `JobSpy`, `Built In`, `Watchlists`, `Remotive`, and `USAJOBS` in **Settings & Resume → Board Sources**, or override them per run via the **Sources** popover next to **Run Scrape** (CLI: `--sources jobspy,remotive`).
 - **USAJOBS Federal API (Opt-In):** Register for a free key at [developer.usajobs.gov](https://developer.usajobs.gov/) and set `USAJOBS_API_KEY` and `USAJOBS_EMAIL` in `.env`. When left blank, USAJOBS is skipped silently with zero warnings.
 - **Custom Alert Thresholds & Webhooks (Discord / Slack / ntfy):** Inside **Settings & Resume**, optionally turn on **Desktop Alert Threshold** to notify only on high-score matches (e.g., `≥ 90`) while still ingesting `80+` matches into your Inbox, and configure an optional **Webhook URL** (with **Test Webhook**) so Docker-only setups also receive high-score alerts. Test host alerts anytime with `python worker/scrape_and_score.py --test-notify`.
@@ -122,7 +122,7 @@ python worker/scrape_and_score.py --hours 48 --notify-threshold 90
 python worker/scrape_and_score.py --test-notify
 ```
 
-> **Note on LinkedIn (`429`) & ZipRecruiter (`307`):** Default `JOBSPY_SITES=indeed,glassdoor` produces clean unproxied runs with full job descriptions. If you add `linkedin,zip_recruiter`, the worker automatically trips a per-site circuit breaker after the first rate-limit/block response—or configure `PROXIES` in `.env` for high-volume scraping.
+> **Note on LinkedIn (`429`), ZipRecruiter (`307`/`403`) & Proxies:** Default `JOBSPY_SITES=indeed,glassdoor` produces clean unproxied runs with full job descriptions. If you add `linkedin,zip_recruiter`, configure `PROXIES` (HTTP or `socks5h://` — `PySocks` is included, and Docker auto-rewrites `localhost:<port>` / `127.0.0.1:<port>` to `host.docker.internal:<port>`). `JOBSPY_PROXY_SITES` defaults to `linkedin,zip_recruiter` so `indeed,glassdoor` stay direct. Test proxy health anytime with `python worker/scrape_and_score.py --test-proxies`. See [docs/SCRAPING_AND_PROXY_ANALYSIS.md](./docs/SCRAPING_AND_PROXY_ANALYSIS.md) for the full source matrix, proxy benchmarks, and troubleshooting guide.
 
 ### Daily Automation (Cron / Task Scheduler / Antigravity)
 Schedule `docker compose run --rm worker --hours 26` (or host `.venv` Python running `worker/scrape_and_score.py --hours 26`) once or twice daily (`0 8 * * *` or `0 8,17 * * *`) using your OS scheduler or an Antigravity `/schedule` task. The 2-hour overlap buffer prevents missed postings while fingerprint deduplication guarantees zero duplicates.
@@ -135,6 +135,7 @@ Schedule `docker compose run --rm worker --hours 26` (or host `.venv` Python run
 job-tracker/
 ├── README.md               # Quick Start, onboarding & usage guide
 ├── AGENTS.md               # Coding-agent architecture guide & invariants
+├── THREAT-MODEL.md         # Local threat model & verified security invariants (I1–I22)
 ├── LICENSE                 # MIT License
 ├── docker-compose.yml      # Single app stack + local-gpu / local-cpu / worker profiles
 ├── Dockerfile              # Multi-stage React SPA + FastAPI + Worker image
@@ -143,6 +144,7 @@ job-tracker/
 ├── docs/
 │   ├── MODELS.md           # Hardware-to-model guide (CPU, AMD RX 570, NVIDIA, Mac, Cloud)
 │   ├── CONTRACTS.md        # SQLite schema, REST API contract & scoring rules
+│   ├── SCRAPING_AND_PROXY_ANALYSIS.md  # Source matrix, proxy benchmarks & troubleshooting
 │   └── assets/             # Clean dark-mode README screenshots (synthetic demo data)
 ├── backend/                # FastAPI REST API, raw sqlite3 + rolling backups, neutral seed
 ├── frontend/               # Dark-mode React + Vite + Tailwind + @dnd-kit Kanban SPA
@@ -183,5 +185,8 @@ cd frontend && npm run build
 - [x] **Remotive & SmartRecruiters** *(v1.2 — `worker/remotive_scraper.py` public remote JSON API + `smartrecruiters:<slug>` watchlist support with pre-filtered detail fetches)*
 - [x] **Manual Add, Follow-Up Reminders & Bulk Inbox Actions** *(v1.2 — `+ Add Job` modal / `POST /api/jobs/manual`, configurable `followup_days` highlights, and atomic `POST /api/jobs/bulk-status` Inbox Archive/Ignore)*
 - [x] **README Screenshots & `v1.1.0` Release** *(v1.2 — dark-mode synthetic screenshots in `docs/assets/`, CI badge & `v1.1.0` GitHub Release)*
+- [x] **Proxy Routing, SOCKS5 Support & Diagnostics** *(v1.3 — `PySocks`, selective `JOBSPY_PROXY_SITES` / `--proxy-sites`, Docker loopback rewrite, credential masking & `--test-proxies`)*
+- [x] **Built In Enrichment & Stage 2 Scoring Guardrails** *(v1.3 — `daysSinceUpdated` filtering, path-based slugs, `@graph JobPosting` detail JSON-LD extraction, fail-closed `enforce_score_gates()`, and high-precision two-way clearance guardrail)*
+- [x] **Security Hardening, Performance & Accessibility** *(v1.3 — shared `worker/_common.py` with SSRF IP pinning, local `Host`/CSRF guard, CSV formula neutralization, resume upload limits/pruning, non-root `appuser` & loopback binding, `GZipMiddleware` + `Cache-Control`, Vite lazy code-splitting, keyboard/ARIA accessibility & `THREAT-MODEL.md`)*
 
 Roadmap tracking is in [Issue #1 (v1.2 Roadmap)](https://github.com/SheepFlamingo/job-tracker/issues/1).
