@@ -2862,3 +2862,98 @@ def test_security_ssrf_webhooks_manual_intake_and_scrapers(monkeypatch: pytest.M
     finally:
         sess.close()
     assert dialed_addrs == [("93.184.216.34", 443)]
+
+
+def test_entrypoint_data_dir_normalization_and_privilege_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+    import types
+    from backend import entrypoint
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    db_file = data_dir / "jobs.db"
+    db_file.write_bytes(b"sqlite")
+    link_file = data_dir / "evil_link.db"
+    link_file.write_bytes(b"target")
+
+    chowned: list[tuple[str, int, int, bool]] = []
+    chmodded: list[tuple[str, int]] = []
+    real_islink = os.path.islink
+
+    monkeypatch.setattr(
+        os,
+        "chown",
+        lambda path, uid, gid, follow_symlinks=True: chowned.append(
+            (str(path), uid, gid, follow_symlinks)
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        os,
+        "chmod",
+        lambda path, mode: chmodded.append((str(path), mode)),
+    )
+    monkeypatch.setattr(
+        os.path,
+        "islink",
+        lambda path: True if str(path) == str(link_file) else real_islink(path),
+    )
+
+    entrypoint.ensure_data_dir_writable(data_dir, 1000, 1000)
+
+    assert (data_dir / "backups").is_dir()
+    assert (data_dir / "resumes").is_dir()
+    chowned_paths = {p for p, _, _, _ in chowned}
+    assert str(data_dir) in chowned_paths
+    assert str(db_file) in chowned_paths
+    assert str(data_dir / "backups") in chowned_paths
+    assert str(data_dir / "resumes") in chowned_paths
+    assert str(link_file) not in chowned_paths
+    assert all(follow is False for _, _, _, follow in chowned)
+
+    # Verify privilege-drop order when starting as root
+    events: list[tuple[Any, ...]] = []
+    fake_pwd = types.SimpleNamespace(
+        getpwnam=lambda name: types.SimpleNamespace(
+            pw_uid=1000, pw_gid=1000, pw_dir="/home/appuser"
+        )
+    )
+    monkeypatch.setitem(sys.modules, "pwd", fake_pwd)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(
+        os, "setgroups", lambda gids: events.append(("setgroups", list(gids))), raising=False
+    )
+    monkeypatch.setattr(
+        os, "setgid", lambda gid: events.append(("setgid", gid)), raising=False
+    )
+    monkeypatch.setattr(
+        os, "setuid", lambda uid: events.append(("setuid", uid)), raising=False
+    )
+    monkeypatch.setattr(
+        os, "execvp", lambda cmd, args: events.append(("execvp", cmd, list(args)))
+    )
+    monkeypatch.setattr(
+        entrypoint,
+        "ensure_data_dir_writable",
+        lambda target, uid, gid: events.append(("chown_dir", Path(target), uid, gid)),
+    )
+
+    entrypoint.drop_privileges_and_exec(
+        ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"],
+        data_dir=data_dir,
+    )
+    assert events == [
+        ("chown_dir", data_dir, 1000, 1000),
+        ("setgroups", [1000]),
+        ("setgid", 1000),
+        ("setuid", 1000),
+        ("execvp", "uvicorn", ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]),
+    ]
+
+    # When already non-root, skip chown/privilege drop and exec directly
+    events.clear()
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+    entrypoint.drop_privileges_and_exec(["uvicorn", "backend.main:app"], data_dir=data_dir)
+    assert events == [("execvp", "uvicorn", ["uvicorn", "backend.main:app"])]

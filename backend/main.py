@@ -467,7 +467,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Local AI Job Aggregator & Kanban Tracker",
-    version="1.3.0",
+    version="1.3.1",
     lifespan=lifespan,
 )
 

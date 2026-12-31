@@ -87,7 +87,7 @@ JobTrack is a self-hosted, single-user, local AI job aggregator and Kanban track
 - invariants:
   - I17 `.env`, `data/`, and `models/` are excluded from version control and Docker build contexts. Enforced: `.gitignore`, `.dockerignore`.
   - I18 Launcher scripts edit `.env` safely via `ENVIRON` in `awk` with `chmod 600 .env`, `umask 077`, and `mktemp` (`start.sh`) and `.NET` file APIs (`start.ps1`) without `eval` or `Invoke-Expression`; `start.sh` writes Ollama logs under `${HOME:-.}/.cache/jobtrack/ollama.log`. Enforced: `start.sh` `set_env`, `start.ps1` `Set-EnvValue`.
-  - I22 Container runtime runs as non-root `appuser` (`uid 1000`), publishes host ports on loopback `${BIND_HOST:-127.0.0.1}` by default, sets `security_opt: ["no-new-privileges:true"]` on `app`/`worker`, and invokes `ollama pull` via exec-form argv (no `/bin/sh -c`). Enforced: `Dockerfile`, `docker-compose.yml`.
+  - I22 Container runtime drops to non-root `appuser` (`uid 1000`) via `backend/entrypoint.py` after normalizing `/app/data` ownership without following symlinks (`worker` runs directly as `user: "1000:1000"`), publishes host ports on loopback `${BIND_HOST:-127.0.0.1}` by default, sets `security_opt: ["no-new-privileges:true"]` on `app`/`worker`, and invokes `ollama pull` via exec-form argv (no `/bin/sh -c`). Enforced: `Dockerfile`, `backend/entrypoint.py`, `docker-compose.yml`.
 - sinks: Docker published host ports, container entrypoint shell commands, `.env` file creation/updates
 
 ## Global invariants

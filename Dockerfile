@@ -30,7 +30,7 @@ RUN mkdir -p /app/data/backups /app/data/resumes \
     && useradd -u 1000 -m -s /usr/sbin/nologin appuser \
     && chown -R appuser:appuser /app
 
-USER appuser
+ENTRYPOINT ["python", "/app/backend/entrypoint.py"]
 
 EXPOSE 8000
 
